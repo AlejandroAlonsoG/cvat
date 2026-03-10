@@ -829,7 +829,7 @@ class CanvasWrapperComponent extends React.PureComponent<Props> {
             jobInstance, activatedStateID, activatedElementID, workspace, onActivateObject,
         } = this.props;
 
-        if (![Workspace.STANDARD, Workspace.REVIEW, Workspace.SINGLE_SHAPE].includes(workspace)) {
+        if (![Workspace.STANDARD, Workspace.REVIEW, Workspace.SINGLE_SHAPE, Workspace.SIMPLIFIED].includes(workspace)) {
             return;
         }
 

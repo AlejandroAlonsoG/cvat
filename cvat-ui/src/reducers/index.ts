@@ -944,6 +944,7 @@ export enum Workspace {
     SINGLE_SHAPE = 'Single shape',
     TAGS = 'Tag annotation',
     REVIEW = 'Review',
+    SIMPLIFIED = 'Paleontology',
 }
 
 export enum GridColor {

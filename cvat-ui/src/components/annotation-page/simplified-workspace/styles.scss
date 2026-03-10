@@ -1,0 +1,193 @@
+// Copyright (C) CVAT.ai Corporation
+//
+// SPDX-License-Identifier: MIT
+
+@import 'base';
+
+// ===== Main workspace layout =====
+.cvat-simplified-workspace.ant-layout {
+    height: 100%;
+
+    > .ant-layout-content {
+        overflow: hidden hidden;
+    }
+}
+
+.cvat-simplified-workspace-center {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    flex: 1;
+}
+
+// ===== Metadata Top Box =====
+.cvat-simplified-metadata-top-box {
+    padding: 4px 8px;
+    background: $background-color-2;
+    border-bottom: 1px solid $border-color-1;
+    flex-shrink: 0;
+
+    .ant-alert {
+        padding: 4px 12px;
+    }
+
+    .ant-alert-message {
+        font-size: 12px;
+    }
+}
+
+.cvat-simplified-metadata-paths-list {
+    display: block;
+    list-style: none;
+    margin: 2px 0 0;
+    padding: 0 0 0 12px;
+
+    li {
+        display: block;
+        font-size: 12px;
+        line-height: 1.6;
+        padding: 1px 0;
+
+        &::before {
+            content: '📁 ';
+        }
+    }
+}
+
+// ===== Right Panel =====
+.cvat-simplified-right-panel.ant-layout-sider {
+    background: white;
+    border-left: 1px solid $border-color-1;
+    overflow-y: auto;
+    overflow-x: hidden;
+    z-index: 2;
+
+    .ant-layout-sider-children {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+    }
+}
+
+.cvat-simplified-right-panel-inner {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow-y: auto;
+}
+
+// Section styling
+.cvat-simplified-section {
+    .ant-collapse-header {
+        font-weight: 600;
+        font-size: 13px;
+        padding: 6px 0 !important;
+    }
+
+    .ant-collapse-content-box {
+        padding: 4px 0 !important;
+    }
+}
+
+// Attribute list (reuses standard ItemAttributeComponent)
+.cvat-simplified-attribute-list {
+    padding: 4px 0;
+}
+
+.cvat-simplified-attribute-row {
+    margin-bottom: 6px;
+    width: 100%;
+}
+
+// Quick flags
+.cvat-simplified-quick-flags {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 0;
+}
+
+.cvat-simplified-quick-flag-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 12px;
+    border: 1px solid $border-color-1;
+    border-radius: $border-radius-base;
+    background: $background-color-2;
+    transition: box-shadow 0.2s;
+
+    &:hover {
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+    }
+
+    .ant-typography {
+        font-size: 13px;
+    }
+
+    .ant-switch-checked {
+        background-color: #52c41a;
+    }
+}
+
+// ===== Draw Fossil Button =====
+.cvat-simplified-draw-fossil-row {
+    margin-bottom: 8px;
+
+    .ant-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 36px;
+        font-size: 13px;
+        line-height: 1;
+
+        .anticon {
+            font-size: 14px;
+            line-height: 1;
+
+            svg {
+                width: 14px;
+                height: 14px;
+            }
+        }
+    }
+}
+
+// ===== Fossil Item =====
+.cvat-simplified-fossil-item {
+    padding: 8px;
+    margin-bottom: 6px;
+    border: 1px solid $border-color-1;
+    border-radius: $border-radius-base;
+    background: $background-color-2;
+    cursor: pointer;
+    transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
+
+    &:hover {
+        border-color: #40a9ff;
+        box-shadow: 0 0 4px rgba(24, 144, 255, 0.25);
+    }
+
+    &.cvat-simplified-fossil-item-active {
+        border-color: #1890ff;
+        background: #e6f7ff;
+        box-shadow: 0 0 6px rgba(24, 144, 255, 0.35);
+    }
+}
+
+.cvat-simplified-fossil-item-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+    cursor: pointer;
+    padding: 2px 0;
+    border-radius: 2px;
+
+    &:hover {
+        background: rgba(24, 144, 255, 0.06);
+    }
+}

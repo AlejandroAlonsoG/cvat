@@ -5,9 +5,10 @@
 
 import React, { useEffect, useCallback } from 'react';
 import { Col } from 'antd/lib/grid';
-import Icon, { InfoCircleOutlined } from '@ant-design/icons';
+import Icon, { InfoCircleOutlined, ExperimentOutlined } from '@ant-design/icons';
 import Select from 'antd/lib/select';
 import Button from 'antd/lib/button';
+import Switch from 'antd/lib/switch';
 import Modal from 'antd/lib/modal';
 import notification from 'antd/lib/notification';
 
@@ -149,6 +150,17 @@ function RightGroup(props: Props): JSX.Element {
                 <Icon component={FilterIcon} />
                 Filters
             </Button>
+            <div className='cvat-paleontology-mode-toggle' style={{ display: 'inline-flex', alignItems: 'center', marginRight: 12 }}>
+                <ExperimentOutlined style={{ marginRight: 4, fontSize: 16 }} />
+                <span style={{ marginRight: 6, fontSize: 12, whiteSpace: 'nowrap' }}>Paleontology</span>
+                <Switch
+                    size='small'
+                    checked={workspace === Workspace.SIMPLIFIED}
+                    onChange={(checked: boolean) => {
+                        changeWorkspace(checked ? Workspace.SIMPLIFIED : Workspace.STANDARD);
+                    }}
+                />
+            </div>
             <div>
                 <Select
                     popupClassName='cvat-workspace-selector-dropdown'

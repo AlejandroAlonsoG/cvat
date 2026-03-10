@@ -22,8 +22,15 @@ spec:
   handler: main:handler
   eventTimeout: 30s
   env:
+    # RUNTIME PROXY (For when the model is predicting)
     - name: PYTHONPATH
       value: /opt/nuclio/sam
+    - name: http_proxy
+      value: 'http://192.168.22.3:8080'
+    - name: https_proxy
+      value: 'http://192.168.22.3:8080'
+    - name: no_proxy
+      value: 'localhost,127.0.0.1'
 
   build:
     image: cvat.pth.facebookresearch.sam.vit_h:latest-gpu
@@ -31,6 +38,17 @@ spec:
 
     directives:
       preCopy:
+      # --- NEW: BUILD-TIME PROXY ---
+      # This allows apt, pip, and curl to reach the internet during the container build
+        - kind: ENV
+          value: http_proxy=http://192.168.22.3:8080
+        - kind: ENV
+          value: https_proxy=http://192.168.22.3:8080
+        - kind: ENV
+          value: HTTP_PROXY=http://192.168.22.3:8080
+        - kind: ENV
+          value: HTTPS_PROXY=http://192.168.22.3:8080
+      # -----------------------------
       # set NVIDIA container runtime settings
         - kind: ENV
           value: NVIDIA_VISIBLE_DEVICES=all
