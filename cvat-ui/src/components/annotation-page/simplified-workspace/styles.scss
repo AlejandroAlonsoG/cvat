@@ -77,6 +77,16 @@
     overflow-y: auto;
 }
 
+.cvat-simplified-right-panel-collapse {
+    flex: 1 1 auto;
+}
+
+.cvat-simplified-right-panel-footer {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid $border-color-1;
+}
+
 // Section styling
 .cvat-simplified-section {
     .ant-collapse-header {
@@ -132,6 +142,17 @@
 }
 
 // ===== Draw Fossil Button =====
+.cvat-simplified-rotate-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 8px;
+
+    .ant-btn {
+        width: 100%;
+    }
+}
+
 .cvat-simplified-draw-fossil-row {
     margin-bottom: 8px;
 

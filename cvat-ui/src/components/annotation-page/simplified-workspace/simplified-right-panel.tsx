@@ -8,13 +8,16 @@ import Layout from 'antd/lib/layout';
 import Collapse from 'antd/lib/collapse';
 import Switch from 'antd/lib/switch';
 import Button from 'antd/lib/button';
+import Input from 'antd/lib/input';
+import Select from 'antd/lib/select';
 import Typography from 'antd/lib/typography';
 import Empty from 'antd/lib/empty';
 import Divider from 'antd/lib/divider';
 import { Row } from 'antd/lib/grid';
+import Col from 'antd/lib/col';
 import { DeleteOutlined } from '@ant-design/icons';
 
-import { ActiveControl, CombinedState } from 'reducers';
+import { ActiveControl, CombinedState, Rotation } from 'reducers';
 import { ObjectType, ShapeType, getCore } from 'cvat-core-wrapper';
 import { Canvas } from 'cvat-canvas-wrapper';
 import {
@@ -23,6 +26,7 @@ import {
     updateAnnotationsAsync,
     removeObjectAsync,
     rememberObject,
+    rotateCurrentFrame,
 } from 'actions/annotation-actions';
 import ItemAttributeComponent from 'components/annotation-page/standard-workspace/objects-side-bar/object-item-attribute';
 
@@ -31,13 +35,16 @@ const { Panel } = Collapse;
 const { Text } = Typography;
 
 // Metadata attribute names to display in the form (excluding uuid & original_path)
-const METADATA_DISPLAY_ATTRS = ['specimen_id', 'macroclass', 'class', 'genera', 'campaign_year'];
+const METADATA_DISPLAY_ATTRS = ['specimen_id', 'macroclass', 'class', 'genera'];
+
+const SPECIMEN_PREFIX_OPTIONS = ['LH', 'MCCM-LH', 'UNK', 'NO', 'ADR', 'CER-BUE', 'K-BUE'];
+const SPECIMEN_PLATE_OPTIONS = ['', 'a', 'b', 'ab', 'c'];
 
 // Taphonomy attribute names
-const TAPHONOMY_ATTRS = ['completeness', 'physical_integrity', 'visual_contrast'];
+const TAPHONOMY_ATTRS = ['specimen_intactness', 'surface_integrity', 'visual_contrast'];
 
 // Quick flag tag label names
-const QUICK_FLAG_LABELS = ['Noise', 'Multiple_Fossils', 'Different_Condition'];
+const QUICK_FLAG_LABELS = ['Noise', 'Multiple_Fossils', 'Different_Condition', 'Low_annotation_confidence'];
 
 /**
  * Find tag on current frame by label name.
@@ -58,6 +65,213 @@ function findAllFossilPolygons(states: any[]): any[] {
             (s.objectType === ObjectType.SHAPE || s.objectType === ObjectType.TRACK) &&
             s.shapeType === ShapeType.POLYGON &&
             s.label?.name?.toLowerCase() === 'fossil',
+    );
+}
+
+function parseSpecimenID(rawValue: string): { prefix: string; numberPart: string; plate: string } {
+    const value = (rawValue || '').trim();
+    if (!value) {
+        return { prefix: SPECIMEN_PREFIX_OPTIONS[0], numberPart: '', plate: '' };
+    }
+
+    const parts = value.split('-');
+
+    // Full format: <prefix>-<number>-<plate>
+    if (parts.length >= 3) {
+        const plateCandidate = parts[parts.length - 1];
+        const numberCandidate = parts[parts.length - 2];
+        const prefixCandidate = parts.slice(0, -2).join('-');
+
+        if (
+            SPECIMEN_PREFIX_OPTIONS.includes(prefixCandidate) &&
+            SPECIMEN_PLATE_OPTIONS.includes(plateCandidate)
+        ) {
+            return {
+                prefix: prefixCandidate,
+                numberPart: numberCandidate,
+                plate: plateCandidate,
+            };
+        }
+    }
+
+    // No-plate form: <prefix>-<number>
+    if (parts.length >= 2) {
+        const numberCandidate = parts[parts.length - 1];
+        const prefixCandidate = parts.slice(0, -1).join('-');
+
+        if (SPECIMEN_PREFIX_OPTIONS.includes(prefixCandidate)) {
+            return {
+                prefix: prefixCandidate,
+                numberPart: numberCandidate,
+                plate: '',
+            };
+        }
+    }
+
+    // Unparseable: keep whole value in number part so user can edit it
+    return {
+        prefix: SPECIMEN_PREFIX_OPTIONS[0],
+        numberPart: value,
+        plate: '',
+    };
+}
+
+function composeSpecimenID(prefix: string, numberPart: string, plate: string): string {
+    const safePrefix = (prefix || '').trim();
+    const safeNumber = (numberPart || '').trim();
+    const safePlate = (plate || '').trim();
+
+    if (!safePrefix && !safeNumber && !safePlate) {
+        return '';
+    }
+
+    if (safePlate) {
+        return [safePrefix, safeNumber, safePlate].filter(Boolean).join('-');
+    }
+
+    return [safePrefix, safeNumber].filter(Boolean).join('-');
+}
+
+interface SpecimenIDAttributeComponentProps {
+    attrID: number;
+    attrName: string;
+    value: string;
+    changeAttribute(attrID: number, value: string): void;
+}
+
+function SpecimenIDAttributeComponent({
+    attrID,
+    attrName,
+    value,
+    changeAttribute,
+}: SpecimenIDAttributeComponentProps): JSX.Element {
+    const attrNameStyle: React.CSSProperties = { wordBreak: 'break-word', lineHeight: '1em', fontSize: 12 };
+    const [editing, setEditing] = React.useState(false);
+    const [prefix, setPrefix] = React.useState(SPECIMEN_PREFIX_OPTIONS[0]);
+    const [numberPart, setNumberPart] = React.useState('');
+    const [plate, setPlate] = React.useState('');
+    const wrapperRef = React.useRef<HTMLDivElement | null>(null);
+
+    const syncFromValue = useCallback((currentValue: string) => {
+        const parsed = parseSpecimenID(currentValue);
+        setPrefix(parsed.prefix);
+        setNumberPart(parsed.numberPart);
+        setPlate(parsed.plate);
+    }, []);
+
+    useEffect(() => {
+        if (!editing) {
+            syncFromValue(value);
+        }
+    }, [value, editing, syncFromValue]);
+
+    const openEditor = useCallback(() => {
+        syncFromValue(value);
+        setEditing(true);
+    }, [syncFromValue, value]);
+
+    const persist = useCallback((nextPrefix: string, nextNumber: string, nextPlate: string) => {
+        const composed = composeSpecimenID(nextPrefix, nextNumber, nextPlate);
+        changeAttribute(attrID, composed);
+    }, [attrID, changeAttribute]);
+
+    useEffect(() => {
+        if (!editing) return () => {};
+
+        const onMouseDown = (event: MouseEvent): void => {
+            const target = event.target as Node;
+            const targetElement = event.target as Element | null;
+
+            // Antd Select dropdowns are rendered in a portal. Clicking an option should not
+            // be treated as an outside click that closes this editor.
+            if (targetElement?.closest('.ant-select-dropdown')) {
+                return;
+            }
+
+            if (wrapperRef.current && !wrapperRef.current.contains(target)) {
+                setEditing(false);
+            }
+        };
+
+        document.addEventListener('mousedown', onMouseDown);
+        return () => document.removeEventListener('mousedown', onMouseDown);
+    }, [editing]);
+
+    if (!editing) {
+        return (
+            <>
+                <Col span={8} style={attrNameStyle}>
+                    <Text className='cvat-text'>{attrName}</Text>
+                </Col>
+                <Col span={16}>
+                    <Input
+                        size='small'
+                        value={value}
+                        placeholder='specimen_id'
+                        onClick={openEditor}
+                        onFocus={openEditor}
+                        readOnly
+                    />
+                </Col>
+            </>
+        );
+    }
+
+    return (
+        <>
+            <Col span={8} style={attrNameStyle}>
+                <Text className='cvat-text'>{attrName}</Text>
+            </Col>
+            <Col span={16}>
+                <div
+                    ref={wrapperRef}
+                    style={{
+                        width: '100%',
+                        minWidth: 0,
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 1fr) minmax(72px, 0.8fr)',
+                        gap: 6,
+                    }}
+                >
+                    <Select
+                        value={prefix}
+                        style={{ width: '100%', minWidth: 0 }}
+                        dropdownMatchSelectWidth={false}
+                        onChange={(nextPrefix: string) => {
+                            setPrefix(nextPrefix);
+                            persist(nextPrefix, numberPart, plate);
+                        }}
+                        options={SPECIMEN_PREFIX_OPTIONS.map((option) => ({ value: option, label: option }))}
+                    />
+
+                    <Input
+                        size='small'
+                        value={numberPart}
+                        placeholder='number'
+                        onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                            const nextNumber = event.target.value;
+                            setNumberPart(nextNumber);
+                            persist(prefix, nextNumber, plate);
+                        }}
+                        style={{ width: '100%', minWidth: 0 }}
+                    />
+
+                    <Select
+                        value={plate}
+                        style={{ width: '100%', minWidth: 0 }}
+                        dropdownMatchSelectWidth={false}
+                        onChange={(nextPlate: string) => {
+                            setPlate(nextPlate);
+                            persist(prefix, numberPart, nextPlate);
+                        }}
+                        options={SPECIMEN_PLATE_OPTIONS.map((option) => ({
+                            value: option,
+                            label: option || '(empty)',
+                        }))}
+                    />
+                </div>
+            </Col>
+        </>
     );
 }
 
@@ -101,15 +315,24 @@ function AttributeList({ objectState, attrNames }: AttributeListProps): JSX.Elem
 
                 return (
                     <Row key={attrID} className='cvat-simplified-attribute-row'>
-                        <ItemAttributeComponent
-                            readonly={false}
-                            attrInputType={attrDef.inputType}
-                            attrValues={attrDef.values}
-                            attrValue={String(currentValue)}
-                            attrName={attrName}
-                            attrID={attrID}
-                            changeAttribute={changeAttribute}
-                        />
+                        {attrName === 'specimen_id' ? (
+                            <SpecimenIDAttributeComponent
+                                attrID={attrID}
+                                attrName={attrName}
+                                value={String(currentValue)}
+                                changeAttribute={changeAttribute}
+                            />
+                        ) : (
+                            <ItemAttributeComponent
+                                readonly={false}
+                                attrInputType={attrDef.inputType}
+                                attrValues={attrDef.values}
+                                attrValue={String(currentValue)}
+                                attrName={attrName}
+                                attrID={attrID}
+                                changeAttribute={changeAttribute}
+                            />
+                        )}
                     </Row>
                 );
             })}
@@ -300,6 +523,50 @@ function FossilsSection(): JSX.Element {
     );
 }
 
+function SimplifiedRotateControls(): JSX.Element {
+    const dispatch = useDispatch();
+    const labels = useSelector((state: CombinedState) => state.annotation.job.labels);
+    const frameData = useSelector((state: CombinedState) => state.annotation.player.frame.data);
+    const canvasInstance = useSelector(
+        (state: CombinedState) => state.annotation.canvas.instance as Canvas,
+    );
+    const activeControl = useSelector(
+        (state: CombinedState) => state.annotation.canvas.activeControl,
+    );
+
+    const controlsDisabled = !labels.length || frameData?.deleted;
+    const isDrawing = activeControl === ActiveControl.DRAW_POLYGON;
+
+    const handleRotate = useCallback((rotation: Rotation) => {
+        // Avoid edge cases while actively drawing a polygon.
+        if (isDrawing && canvasInstance) {
+            canvasInstance.draw({ enabled: false });
+        }
+        dispatch(rotateCurrentFrame(rotation));
+    }, [dispatch, isDrawing, canvasInstance]);
+
+    return (
+        <div className='cvat-simplified-right-panel-footer'>
+            <div className='cvat-simplified-rotate-row'>
+                <Button
+                    onClick={() => handleRotate(Rotation.ANTICLOCKWISE90)}
+                    disabled={controlsDisabled}
+                    size='middle'
+                >
+                    ↺ Rotate Left
+                </Button>
+                <Button
+                    onClick={() => handleRotate(Rotation.CLOCKWISE90)}
+                    disabled={controlsDisabled}
+                    size='middle'
+                >
+                    ↻ Rotate Right
+                </Button>
+            </div>
+        </div>
+    );
+}
+
 // ===================== QUICK FLAGS SECTION =====================
 interface QuickFlagsSectionProps {
     states: any[];
@@ -363,6 +630,7 @@ function SimplifiedRightPanel(): JSX.Element {
         >
             <div className='cvat-simplified-right-panel-inner'>
                 <Collapse
+                    className='cvat-simplified-right-panel-collapse'
                     defaultActiveKey={['metadata', 'fossils', 'quickflags']}
                     bordered={false}
                     ghost
@@ -387,6 +655,8 @@ function SimplifiedRightPanel(): JSX.Element {
                         />
                     </Panel>
                 </Collapse>
+
+                <SimplifiedRotateControls />
             </div>
         </Layout.Sider>
     );
