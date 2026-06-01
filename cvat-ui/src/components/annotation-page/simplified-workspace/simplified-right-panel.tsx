@@ -34,8 +34,19 @@ const cvat = getCore();
 const { Panel } = Collapse;
 const { Text } = Typography;
 
-// Metadata attribute names to display in the form (excluding uuid & original_path)
-const METADATA_DISPLAY_ATTRS = ['specimen_id', 'macroclass', 'class', 'genera'];
+// Always-visible metadata fields shown above the collapsible taxonomy.
+const METADATA_PRIMARY_ATTRS = ['specimen_id', 'macroclass'];
+
+// Taxonomy detail levels (collapsed by default, shown below macroclass).
+// Full hierarchy used by updated datasets. Old datasets only carry a subset
+// (e.g. class/genera) — AttributeList silently skips attrs not on the label,
+// so this list stays retrocompatible.
+const TAXONOMY_DETAIL_ATTRS = [
+    'kingdom', 'subkingdom', 'phylum_division', 'subphylum', 'superclass',
+    'class', 'subclass', 'infraclass', 'order', 'suborder',
+    'infraorder_superfamily', 'family', 'subfamily', 'genus', 'species',
+    'genera',
+];
 
 const SPECIMEN_PREFIX_OPTIONS = ['LH', 'MCCM-LH', 'UNK', 'NO', 'ADR', 'CER-BUE', 'K-BUE'];
 const SPECIMEN_PLATE_OPTIONS = ['', 'a', 'b', 'ab', 'c'];
@@ -352,7 +363,22 @@ function MetadataSection({ states }: { states: any[] }): JSX.Element {
         );
     }
 
-    return <AttributeList objectState={metadataTag} attrNames={METADATA_DISPLAY_ATTRS} />;
+    const labelAttrs: string[] = metadataTag.label?.attributes?.map((a: any) => a.name) ?? [];
+    // Only render the taxonomy collapse if the label actually carries any detail level.
+    const hasDetailAttrs = TAXONOMY_DETAIL_ATTRS.some((name) => labelAttrs.includes(name));
+
+    return (
+        <div>
+            <AttributeList objectState={metadataTag} attrNames={METADATA_PRIMARY_ATTRS} />
+            {hasDetailAttrs && (
+                <Collapse bordered={false} ghost className='cvat-simplified-taxonomy-collapse'>
+                    <Panel header='Taxonomy details' key='taxonomy-details'>
+                        <AttributeList objectState={metadataTag} attrNames={TAXONOMY_DETAIL_ATTRS} />
+                    </Panel>
+                </Collapse>
+            )}
+        </div>
+    );
 }
 
 // ===================== SINGLE FOSSIL ITEM =====================

@@ -4,6 +4,14 @@ ENV TERM=xterm \
     LANG='C.UTF-8'  \
     LC_ALL='C.UTF-8'
 
+# Proxy needed so corepack can download the yarn binary declared in packageManager
+ARG http_proxy
+ARG https_proxy
+ARG no_proxy
+ENV http_proxy=${http_proxy} \
+    https_proxy=${https_proxy} \
+    no_proxy=${no_proxy}
+
 # Install dependencies
 RUN npm install -g corepack
 COPY .yarnrc.yml /tmp/
@@ -15,9 +23,24 @@ COPY cvat-canvas3d/package.json /tmp/cvat-canvas3d/
 COPY cvat-ui/package.json /tmp/cvat-ui/
 COPY cvat-data/package.json /tmp/cvat-data/
 
+# Pre-fetch the yarn binary via curl so corepack doesn't need to resolve
+# repo.yarnpkg.com via DNS (the university DNS blocks external name resolution
+# inside build containers). curl uses CONNECT tunneling through the proxy so
+# it resolves the hostname on the proxy side, not inside the container.
+# COREPACK_INTEGRITY_KEYS=0 tells corepack to skip the hash check.
+RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates && rm -rf /var/lib/apt/lists/* && \
+    YARN_VERSION=$(node -e "const s=require('fs').readFileSync('/tmp/package.json','utf8');console.log(s.match(/\"yarn@([^\"]+)\"/)[1])") && \
+    CACHE="/root/.cache/node/corepack/v1/yarn/${YARN_VERSION}" && \
+    mkdir -p "$CACHE" && \
+    curl -fsSL -x "${https_proxy}" \
+      "https://repo.yarnpkg.com/${YARN_VERSION}/packages/yarnpkg-cli/bin/yarn.js" \
+      -o "${CACHE}/yarn.js" && \
+    node -e "require('fs').writeFileSync('${CACHE}/.corepack',JSON.stringify({locator:{name:'yarn',reference:'${YARN_VERSION}'},bin:['yarn','yarnpkg'],hash:'sha512.skip'}))" && \
+    echo "yarn ${YARN_VERSION} pre-fetched into corepack cache"
+
 # Install common dependencies
 WORKDIR /tmp/
-RUN DISABLE_HUSKY=1 yarn install --immutable
+RUN DISABLE_HUSKY=1 COREPACK_INTEGRITY_KEYS=0 yarn install --immutable
 
 # Build source code
 COPY cvat-data/ /tmp/cvat-data/

@@ -100,6 +100,22 @@
     }
 }
 
+// Nested taxonomy collapse inside Metadata section
+.cvat-simplified-taxonomy-collapse {
+    margin-top: 2px;
+
+    .ant-collapse-header {
+        font-weight: 400 !important;
+        font-size: 12px !important;
+        padding: 4px 0 !important;
+        color: $text-color-secondary;
+    }
+
+    .ant-collapse-content-box {
+        padding: 2px 0 !important;
+    }
+}
+
 // Attribute list (reuses standard ItemAttributeComponent)
 .cvat-simplified-attribute-list {
     padding: 4px 0;

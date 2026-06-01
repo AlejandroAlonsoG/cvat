@@ -1107,6 +1107,7 @@ class CanvasWrapperComponent extends React.PureComponent<Props> {
             canvasIsReady,
             annotations,
             activatedStateID,
+            workspace,
             focusedObjectPadding,
             onSwitchAutomaticBordering,
             onSwitchZLayer,
@@ -1198,21 +1199,24 @@ class CanvasWrapperComponent extends React.PureComponent<Props> {
                     <UpOutlined className='cvat-canvas-image-setups-trigger' />
                 </Popover>
 
-                <div className='cvat-canvas-z-axis-wrapper'>
-                    <Slider
-                        disabled={minZLayer === maxZLayer}
-                        min={minZLayer}
-                        max={maxZLayer}
-                        value={curZLayer}
-                        vertical
-                        reverse
-                        defaultValue={0}
-                        onChange={(value: number): void => onSwitchZLayer(value as number)}
-                    />
-                    <CVATTooltip title={`Add new layer ${maxZLayer + 1} and switch to it`}>
-                        <PlusCircleOutlined onClick={onAddZLayer} />
-                    </CVATTooltip>
-                </div>
+                {/* The Z-layer slider has no role in the simplified Paleontology view. */}
+                {workspace !== Workspace.SIMPLIFIED && (
+                    <div className='cvat-canvas-z-axis-wrapper'>
+                        <Slider
+                            disabled={minZLayer === maxZLayer}
+                            min={minZLayer}
+                            max={maxZLayer}
+                            value={curZLayer}
+                            vertical
+                            reverse
+                            defaultValue={0}
+                            onChange={(value: number): void => onSwitchZLayer(value as number)}
+                        />
+                        <CVATTooltip title={`Add new layer ${maxZLayer + 1} and switch to it`}>
+                            <PlusCircleOutlined onClick={onAddZLayer} />
+                        </CVATTooltip>
+                    </div>
+                )}
 
                 {showTagsOnFrame ? (
                     <div className='cvat-canvas-frame-tags'>
