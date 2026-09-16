@@ -5,8 +5,15 @@ Usage:
     python generar_cvat_rondas.py --dataset-dir /path/to/dataset [options]
 
 The dataset directory must contain:
-    registries/anotaciones.xlsx  OR  artifacts/registry.parquet   (parquet takes priority)
+    registries/anotaciones.xlsx  OR  artifacts/registry.parquet   (the newer of the two wins)
     registries/hashes.xlsx                                         (optional, speeds up pHash)
+
+Use --registry to load a specific file instead, and --dry-run to check the round
+assignment and the taxonomy against the standard without writing anything.
+
+The taxonomy ranks written to CVAT are read from the taxonomic standard
+(--standard), the same sheet the CVAT server and sync_taxonomy_label.py use, so
+a rank added to the sheet flows through without code changes.
 
 Outputs (written next to this script, or to --output-dir):
     cvat_xmls/<task>.xml         pre-filled CVAT annotation XML per task
@@ -14,7 +21,9 @@ Outputs (written next to this script, or to --output-dir):
 """
 
 import os
+import re
 import argparse
+import importlib.util
 import warnings
 import shutil
 import struct
@@ -54,6 +63,14 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Directorio de salida (por defecto: junto al script).')
     p.add_argument('--solo-calibracion', action='store_true',
                    help='Solo genera R0 (calibración), sin procesar R1-R6.')
+    p.add_argument('--registry', default=None,
+                   help='Registry concreto (.xlsx o .parquet). Por defecto se usa el más reciente '
+                        'entre artifacts/registry.parquet y registries/anotaciones.xlsx.')
+    p.add_argument('--standard', default=DEFAULT_STANDARD_PATH,
+                   help='Estándar taxonómico (.xlsx) del que se leen los rangos a escribir '
+                        f'(por defecto: {DEFAULT_STANDARD_PATH}).')
+    p.add_argument('--dry-run', action='store_true',
+                   help='Solo muestra el reparto por rondas y el informe taxonómico; no escribe nada.')
 
     g = p.add_argument_group('R0 – calibración')
     g.add_argument('--r0-annotators', default='Alex,Paula,JC',
@@ -77,7 +94,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 CVAT_ATTR_MAX_LEN = 4096
 
-# All 16 taxonomy levels in hierarchy order (column names in the new dataset).
+# Fallback when the standard cannot be read. Normally the ranks come from the
+# standard sheet itself (see _load_taxonomy_levels).
 TAXONOMY_LEVELS = [
     'macroclass', 'kingdom', 'subkingdom', 'phylum_division', 'subphylum',
     'superclass', 'class', 'subclass', 'infraclass', 'order', 'suborder',
@@ -87,13 +105,32 @@ TAXONOMY_LEVELS = [
 # Sources that are kept in the main annotation pool (not sent to R6).
 ALLOWED_SOURCES = {'LH', 'MCCM-LH', 'MUPA', 'YCLH'}
 
-# Unknown / placeholder values that count as "not annotated" per field.
+# Unknown / placeholder values that count as "not annotated" per field, on top
+# of the generic Unknown*/Sin_* pattern below.
 UNKNOWN_VALUES: dict[str, set[str]] = {
     'specimen_id': {'unk-00000000', 'unknown', 'sin_specimen'},
-    'genus':       {'unknown_genus', 'unknown', 'sin_genero'},
+    'genus':       {'unknown_genus', 'unknown_genera', 'unknown', 'sin_genero'},
     'class':       {'unknown_class', 'unknown', 'sin_clase'},
     'macroclass':  {'unknown', 'sin_macroclase', 'unknown_macroclass'},
 }
+
+# Placeholders written by this script (Unknown_<Level>), by phdAlex_data_management
+# (Unknown_Class, Unknown_Genera, ...) and in folder names (Sin_Kingdom, ...).
+# The CVAT UI renders the same pattern as an empty field.
+PLACEHOLDER_RE = re.compile(r'^(unknown|sin)([\s_-].*)?$', re.IGNORECASE)
+
+# Registry column names that differ between producers, mapped to the name this
+# script uses. Only true synonyms belong here: `genera` is deliberately absent,
+# it held mixed ranks (family, order, species...) and is not the same as genus.
+COLUMN_ALIASES = {
+    'fuente': 'source',
+}
+
+DEFAULT_STANDARD_PATH = '/mnt/rhome/aag/datasets/standard_taxo/estandard_taxo.xlsx'
+DEFAULT_STANDARD_SHEET = 'Limpia'
+
+_PARSER_PATH = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', '..', 'cvat', 'apps', 'engine', 'paleo_taxonomy.py'))
 
 MISSING_DIR_SENTINEL  = '￿'
 MISSING_HASH_SENTINEL = 'f' * 16
@@ -103,26 +140,85 @@ MISSING_HASH_SENTINEL = 'f' * 16
 # Data loading
 # ---------------------------------------------------------------------------
 
-def _load_registry(dataset_dir: str) -> 'pd.DataFrame':
-    """Load annotation registry; parquet takes priority over xlsx."""
+def _read_registry_file(path: str) -> 'pd.DataFrame':
+    if path.lower().endswith('.parquet'):
+        return pd.read_parquet(path)
+    return pd.read_excel(path)
+
+
+def _load_registry(dataset_dir: str, explicit_path: str | None = None) -> 'pd.DataFrame':
+    """Load the annotation registry.
+
+    With --registry, that exact file. Otherwise the newer of
+    artifacts/registry.parquet and registries/anotaciones.xlsx: the xlsx is the
+    file people edit by hand, and silently preferring an older parquet would
+    make those edits invisible.
+    """
+    if explicit_path:
+        if not os.path.exists(explicit_path):
+            raise FileNotFoundError(f"No existe el registry indicado: {explicit_path!r}")
+        print(f"Cargando registry: {explicit_path}")
+        return _normalize_registry(_read_registry_file(explicit_path))
+
     parquet_path = os.path.join(dataset_dir, 'artifacts', 'registry.parquet')
     xlsx_path    = os.path.join(dataset_dir, 'registries', 'anotaciones.xlsx')
 
-    if os.path.exists(parquet_path):
-        print(f"Cargando registry desde parquet: {parquet_path}")
+    candidates = [p for p in (parquet_path, xlsx_path) if os.path.exists(p)]
+    if not candidates:
+        raise FileNotFoundError(
+            f"No se encontró registry.parquet en {parquet_path!r} "
+            f"ni anotaciones.xlsx en {xlsx_path!r}."
+        )
+
+    candidates.sort(key=os.path.getmtime, reverse=True)
+    for path in candidates:
         try:
-            return pd.read_parquet(parquet_path)
+            print(f"Cargando registry: {path}")
+            if len(candidates) > 1 and path == candidates[0]:
+                print(f"  (más reciente que {os.path.basename(candidates[1])}; usa --registry para forzar otro)")
+            return _normalize_registry(_read_registry_file(path))
         except Exception as e:
-            print(f"  [Aviso] No se pudo leer parquet ({e}), intentando xlsx...")
+            reason = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+            print(f"  [Aviso] No se pudo leer {os.path.basename(path)} ({reason}).")
 
-    if os.path.exists(xlsx_path):
-        print(f"Cargando registry desde xlsx: {xlsx_path}")
-        return pd.read_excel(xlsx_path)
+    raise RuntimeError('No se pudo leer ningún registry.')
 
-    raise FileNotFoundError(
-        f"No se encontró registry.parquet en {parquet_path!r} "
-        f"ni anotaciones.xlsx en {xlsx_path!r}."
-    )
+
+def _normalize_registry(df: 'pd.DataFrame') -> 'pd.DataFrame':
+    """Align column names across registry producers (e.g. `fuente` -> `source`)."""
+    df = df.rename(columns=lambda c: str(c).strip())
+
+    renames = {}
+    for alias, canonical in COLUMN_ALIASES.items():
+        if alias in df.columns and canonical not in df.columns:
+            renames[alias] = canonical
+    if renames:
+        print(f"  Columnas renombradas: {', '.join(f'{a} -> {c}' for a, c in renames.items())}")
+        df = df.rename(columns=renames)
+
+    return df
+
+
+def _load_taxonomy(standard_path: str) -> tuple[list[str], list[tuple[str, ...]] | None]:
+    """Rank attribute names (and accepted branches) from the taxonomic standard.
+
+    Uses the CVAT server's own parser so the ranks written here always match the
+    attributes sync_taxonomy_label.py creates on the label.
+    """
+    try:
+        spec = importlib.util.spec_from_file_location('paleo_taxonomy', _PARSER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        standard = module.read_standard(standard_path, DEFAULT_STANDARD_SHEET)
+    except Exception as e:
+        print(f"[Aviso] No se pudo leer el estándar ({e}). Se usan los rangos por defecto "
+              f"y se omite la validación taxonómica.")
+        return list(TAXONOMY_LEVELS), None
+
+    levels = [level['attr'] for level in standard['levels']]
+    branches = [tuple(_fold(v) for v in row) for row in standard['rows']]
+    print(f"Estándar taxonómico: {standard_path} -> {len(levels)} rangos, {len(branches)} ramas")
+    return levels, branches
 
 
 def _load_hashes(dataset_dir: str) -> tuple[dict, dict]:
@@ -202,8 +298,20 @@ def _is_valid(val, field: str) -> bool:
     s = str(val).strip()
     if not s or s.lower() in {'nan', 'none', ''}:
         return False
+    if PLACEHOLDER_RE.match(s):
+        return False
     unknowns = UNKNOWN_VALUES.get(field, set())
     return s.lower() not in unknowns
+
+
+def _fold(val) -> str:
+    """Case/whitespace-insensitive comparison key for taxonomy values."""
+    if val is None:
+        return ''
+    s = str(val).replace('\u00a0', ' ').strip()
+    if not s or s.lower() in {'nan', 'none'} or PLACEHOLDER_RE.match(s):
+        return ''
+    return re.sub(r'\s+', ' ', s).lower()
 
 
 def _clean_val(val, default: str, max_len: int = CVAT_ATTR_MAX_LEN) -> str:
@@ -260,7 +368,9 @@ def _assign_round(row: 'pd.Series') -> 'pd.Series':
       R5 – everything else
     """
     macro = str(row.get('macroclass', '')).strip()
-    macro_clean = macro if _is_valid(macro, 'macroclass') else 'Sin_Macroclase'
+    # Standard macroclasses contain spaces and parentheses ("Arthropoda (Non-Insecta)");
+    # the task name doubles as a file and directory name, so keep it filesystem-safe.
+    macro_clean = _sanitize_name(macro) if _is_valid(macro, 'macroclass') else 'Sin_Macroclase'
 
     source = str(row.get('source', '')).strip().upper()
     if source and source not in ALLOWED_SOURCES:
@@ -531,10 +641,62 @@ def _order_non_r0(df: 'pd.DataFrame', dataset_dir: str, hashes_by_uuid: dict, ha
 
 
 # ---------------------------------------------------------------------------
+# Taxonomy report
+# ---------------------------------------------------------------------------
+
+def _report_taxonomy(df: 'pd.DataFrame', levels: list[str], branches: list[tuple[str, ...]] | None) -> None:
+    """Warn about registry columns and values the CVAT UI will not accept.
+
+    A row is consistent when some branch of the standard agrees with every rank
+    the row fills. Inconsistent rows still load; they show up in red in CVAT.
+    """
+    missing = [level for level in levels if level not in df.columns]
+    if missing:
+        print(f"  [Aviso] El registry no tiene columnas para {len(missing)} rango(s): {', '.join(missing)}. "
+              f"Se escribirán como desconocidos.")
+
+    if branches is None:
+        return
+
+    present = [(i, level) for i, level in enumerate(levels) if level in df.columns]
+    if not present:
+        return
+
+    keys = df[[level for _, level in present]].apply(
+        lambda row: tuple(_fold(v) for v in row), axis=1)
+
+    verdicts: dict[tuple, bool] = {}
+    for key in keys.unique():
+        filled = [(i, value) for (i, _), value in zip(present, key) if value]
+        verdicts[key] = any(all(branch[i] == value for i, value in filled) for branch in branches)
+
+    bad = keys[~keys.map(verdicts)]
+    total = len(keys)
+    print(f"  Taxonomía: {total - len(bad)}/{total} filas coherentes con el estándar.")
+    if bad.empty:
+        return
+
+    print(f"  [Aviso] {len(bad)} filas no encajan en ninguna rama del estándar (saldrán en rojo en CVAT).")
+    # Name the first offending value per distinct combination, top 10.
+    culprits: dict[str, int] = {}
+    for key, count in bad.value_counts().items():
+        for i, (idx, level) in enumerate(present):
+            prefix = [(present[j][0], key[j]) for j in range(i + 1) if key[j]]
+            if key[i] and not any(all(b[k] == v for k, v in prefix) for b in branches):
+                label = f"{level}={key[i]}"
+                culprits[label] = culprits.get(label, 0) + int(count)
+                break
+    for label, count in sorted(culprits.items(), key=lambda kv: -kv[1])[:10]:
+        print(f"      {count:6d}  {label}")
+
+
+# ---------------------------------------------------------------------------
 # XML + staging generation
 # ---------------------------------------------------------------------------
 
-def _make_xml(group: 'pd.DataFrame', dataset_dir: str, task_staging_dir: str) -> tuple[ET.Element, int, int, list, list]:
+def _make_xml(
+    group: 'pd.DataFrame', dataset_dir: str, task_staging_dir: str, taxonomy_levels: list[str],
+) -> tuple[ET.Element, int, int, list, list]:
     """
     Build an <annotations> XML element for one task, and hard-link/copy images
     into `task_staging_dir`.
@@ -587,7 +749,7 @@ def _make_xml(group: 'pd.DataFrame', dataset_dir: str, task_staging_dir: str) ->
                             'current_path': rel_path,
                             'error': f'Copy failed: {e}',
                         })
-                        _write_image_xml(annotations, idx, filename, w, h, row)
+                        _write_image_xml(annotations, idx, filename, w, h, row, taxonomy_levels)
                         continue
             files_ok += 1
         else:
@@ -599,12 +761,15 @@ def _make_xml(group: 'pd.DataFrame', dataset_dir: str, task_staging_dir: str) ->
                 'error': 'File not found',
             })
 
-        _write_image_xml(annotations, idx, filename, w, h, row)
+        _write_image_xml(annotations, idx, filename, w, h, row, taxonomy_levels)
 
     return annotations, files_ok, errors, error_details, warn_details
 
 
-def _write_image_xml(annotations: ET.Element, idx: int, filename: str, w: int, h: int, row: 'pd.Series') -> None:
+def _write_image_xml(
+    annotations: ET.Element, idx: int, filename: str, w: int, h: int, row: 'pd.Series',
+    taxonomy_levels: list[str],
+) -> None:
     """Append one <image> element with a full <tag label="Metadata"> to `annotations`."""
     image_elem = ET.SubElement(annotations, 'image', id=str(idx), name=filename, width=str(w), height=str(h))
     tag_elem   = ET.SubElement(image_elem, 'tag', label='Metadata', source='manual')
@@ -619,8 +784,8 @@ def _write_image_xml(annotations: ET.Element, idx: int, filename: str, w: int, h
     for k, v in fixed.items():
         ET.SubElement(tag_elem, 'attribute', name=k).text = v
 
-    # All 16 taxonomy levels
-    for level in TAXONOMY_LEVELS:
+    # Every rank of the standard
+    for level in taxonomy_levels:
         unknown_default = f'Unknown_{level.replace("_", " ").title().replace(" ", "_")}'
         val = _clean_val(row.get(level), unknown_default)
         ET.SubElement(tag_elem, 'attribute', name=level).text = val
@@ -637,16 +802,29 @@ def main() -> None:
     output_dir  = os.path.abspath(args.output_dir) if args.output_dir else os.path.dirname(os.path.abspath(__file__))
     xml_dir     = os.path.join(output_dir, 'cvat_xmls')
     staging_dir = os.path.join(output_dir, 'cvat_staging')
-    os.makedirs(xml_dir,     exist_ok=True)
-    os.makedirs(staging_dir, exist_ok=True)
+    if not args.dry_run:
+        os.makedirs(xml_dir,     exist_ok=True)
+        os.makedirs(staging_dir, exist_ok=True)
 
     # --- Load data ---
-    df = _load_registry(dataset_dir)
-    hashes_by_uuid, hashes_by_path = _load_hashes(dataset_dir)
+    df = _load_registry(dataset_dir, args.registry)
+    taxonomy_levels, branches = _load_taxonomy(args.standard)
+    _report_taxonomy(df, taxonomy_levels, branches)
 
     # --- Assign rounds R1-R6 ---
     print('Clasificando imágenes en rondas R1–R6...')
     df[['ronda_base', 'macro_limpia', 'cvat_task']] = df.apply(_assign_round, axis=1)
+    print('  ' + ', '.join(f'{r}={n}' for r, n in df['ronda_base'].value_counts().sort_index().items()))
+
+    if args.dry_run:
+        tasks = df.groupby('cvat_task').size()
+        print(f"\n[dry-run] {len(tasks)} tareas R1-R6 (R0 no se muestrea en dry-run):")
+        for task, n in tasks.items():
+            print(f"    {task:40s} {n:6d}")
+        print('\n[dry-run] No se ha escrito nada.')
+        return
+
+    hashes_by_uuid, hashes_by_path = _load_hashes(dataset_dir)
 
     # --- Build R0 calibration ---
     annotators = _parse_annotators(args.r0_annotators)
@@ -704,7 +882,7 @@ def main() -> None:
             shutil.rmtree(task_staging)
         os.makedirs(task_staging, exist_ok=True)
 
-        annotations, n_ok, n_err, errs, warns = _make_xml(group, dataset_dir, task_staging)
+        annotations, n_ok, n_err, errs, warns = _make_xml(group, dataset_dir, task_staging, taxonomy_levels)
         total_files  += n_ok
         total_errors += n_err
         all_error_details.extend(errs)

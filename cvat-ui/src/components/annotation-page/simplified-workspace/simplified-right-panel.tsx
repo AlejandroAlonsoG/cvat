@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import Layout from 'antd/lib/layout';
 import Collapse from 'antd/lib/collapse';
@@ -30,6 +30,13 @@ import {
 } from 'actions/annotation-actions';
 import ItemAttributeComponent from 'components/annotation-page/standard-workspace/objects-side-bar/object-item-attribute';
 
+import {
+    FieldIssue, Selection, TaxonomyStandard,
+    countProblems, fetchTaxonomyStandard,
+    applySelection, selectionFromValues, validateSelection,
+} from './taxonomy-standard';
+import { TaxonomyLevelList, TaxonomyProblemsBadge } from './taxonomy-fields';
+
 const cvat = getCore();
 const { Panel } = Collapse;
 const { Text } = Typography;
@@ -37,16 +44,15 @@ const { Text } = Typography;
 // Always-visible metadata fields shown above the collapsible taxonomy.
 const METADATA_PRIMARY_ATTRS = ['specimen_id', 'macroclass'];
 
-// Taxonomy detail levels (collapsed by default, shown below macroclass).
-// Full hierarchy used by updated datasets. Old datasets only carry a subset
-// (e.g. class/genera) — AttributeList silently skips attrs not on the label,
-// so this list stays retrocompatible.
-const TAXONOMY_DETAIL_ATTRS = [
-    'kingdom', 'subkingdom', 'phylum_division', 'subphylum', 'superclass',
-    'class', 'subclass', 'infraclass', 'order', 'suborder',
-    'infraorder_superfamily', 'family', 'subfamily', 'genus', 'species',
-    'genera',
-];
+// Bookkeeping attributes that are never annotated by hand.
+const METADATA_HIDDEN_ATTRS = ['uuid', 'original_path', 'source'];
+
+// The taxonomy panel switches to standard-driven dropdowns only when the label
+// actually carries the hierarchy. Legacy labels hold only a couple of ranks
+// (e.g. macroclass/class) and keep rendering as plain fields; a label synced
+// with the standard carries all of them. Expressed as a share of whatever the sheet
+// defines, so adding a rank column does not change the rule.
+const STANDARD_MODE_MIN_RANK_RATIO = 0.5;
 
 const SPECIMEN_PREFIX_OPTIONS = ['LH', 'MCCM-LH', 'UNK', 'NO', 'ADR', 'CER-BUE', 'K-BUE'];
 const SPECIMEN_PLATE_OPTIONS = ['', 'a', 'b', 'ab', 'c'];
@@ -292,15 +298,21 @@ interface AttributeListProps {
     attrNames: string[];
 }
 
-function AttributeList({ objectState, attrNames }: AttributeListProps): JSX.Element {
+/**
+ * Writers for a tag's attributes.
+ *
+ * Uses a ref that always points to the latest version of objectState from Redux.
+ * This fixes the stale-closure bug: when the user rapidly changes field A then field B,
+ * the callback for field B will read the post-A objectState from Redux instead of the
+ * stale captured reference.
+ */
+function useAttributeWriter(objectState: any): {
+    changeAttribute(attrID: number, value: string): void;
+    changeAttributes(values: Record<number, string>): void;
+} {
     const dispatch = useDispatch();
     const states = useSelector((state: CombinedState) => state.annotation.annotations.states);
-    const label = objectState.label;
 
-    // Use a ref that always points to the latest version of objectState from Redux.
-    // This fixes the stale-closure bug: when the user rapidly changes field A then field B,
-    // the callback for field B will read the post-A objectState from Redux instead of the
-    // stale captured reference.
     const stateRef = useRef(objectState);
     useEffect(() => {
         const fresh = states.find((s: any) => s.clientID === objectState.clientID);
@@ -309,11 +321,26 @@ function AttributeList({ objectState, attrNames }: AttributeListProps): JSX.Elem
         }
     }, [states, objectState.clientID]);
 
-    const changeAttribute = useCallback((attrID: number, value: string) => {
+    // ObjectState merges the assigned attributes into the existing ones, so a
+    // single call can carry a whole auto-filled branch — one server update and
+    // one undo step instead of a cascade of them.
+    const changeAttributes = useCallback((values: Record<number, string>) => {
+        if (!Object.keys(values).length) return;
         const current = stateRef.current;
-        current.attributes = { [attrID]: value };
+        current.attributes = values;
         dispatch(updateAnnotationsAsync([current]));
     }, [dispatch]);
+
+    const changeAttribute = useCallback((attrID: number, value: string) => {
+        changeAttributes({ [attrID]: value });
+    }, [changeAttributes]);
+
+    return { changeAttribute, changeAttributes };
+}
+
+function AttributeList({ objectState, attrNames }: AttributeListProps): JSX.Element {
+    const label = objectState.label;
+    const { changeAttribute } = useAttributeWriter(objectState);
 
     return (
         <div className='cvat-simplified-attribute-list'>
@@ -351,9 +378,136 @@ function AttributeList({ objectState, attrNames }: AttributeListProps): JSX.Elem
     );
 }
 
+// ===================== TAXONOMIC STANDARD =====================
+
+/**
+ * Load the standard once per page load. `undefined` while in flight, `null`
+ * when unavailable — in which case every label falls back to legacy fields.
+ */
+function useTaxonomyStandard(): TaxonomyStandard | null | undefined {
+    const [standard, setStandard] = useState<TaxonomyStandard | null | undefined>(undefined);
+
+    useEffect(() => {
+        let active = true;
+        fetchTaxonomyStandard().then((result) => {
+            if (active) setStandard(result);
+        });
+        return () => { active = false; };
+    }, []);
+
+    return standard;
+}
+
+interface StandardTaxonomyProps {
+    metadataTag: any;
+    standard: TaxonomyStandard;
+    // Ranks the label carries, as indices into standard.levels.
+    rankIndices: number[];
+    // Attributes on the label that are neither ranks nor primary/hidden fields.
+    extraAttrNames: string[];
+}
+
+/**
+ * Taxonomy driven by the standard: every rank is a searchable dropdown whose
+ * options are only the values still reachable given the rest of the selection,
+ * so nothing outside the sheet can be entered.
+ */
+function StandardTaxonomySection(props: StandardTaxonomyProps): JSX.Element {
+    const {
+        metadataTag, standard, rankIndices, extraAttrNames,
+    } = props;
+
+    const { changeAttributes } = useAttributeWriter(metadataTag);
+
+    const attrIDByName = useMemo(() => {
+        const map = new Map<string, number>();
+        (metadataTag.label?.attributes ?? []).forEach((attr: any) => map.set(attr.name, attr.id));
+        return map;
+    }, [metadataTag.label]);
+
+    // Rebuilt from the store on every change, so the fields always show what is
+    // actually persisted rather than a divergent local copy.
+    const selection: Selection = useMemo(() => {
+        const valueByAttr: Record<string, string> = {};
+        standard.levels.forEach((level) => {
+            const attrID = attrIDByName.get(level.attr);
+            if (attrID !== undefined) {
+                valueByAttr[level.attr] = String(metadataTag.attributes[attrID] ?? '');
+            }
+        });
+        return selectionFromValues(standard, valueByAttr);
+    }, [standard, attrIDByName, metadataTag.attributes]);
+
+    const issues: FieldIssue[] = useMemo(
+        () => validateSelection(standard, selection),
+        [standard, selection],
+    );
+
+    const handleChange = useCallback((index: number, value: string) => {
+        const next = applySelection(standard, selection, index, value);
+
+        // One update carrying every rank the change touched.
+        const updates: Record<number, string> = {};
+        standard.levels.forEach((level, position) => {
+            const attrID = attrIDByName.get(level.attr);
+            if (attrID === undefined || next[position] === selection[position]) return;
+            updates[attrID] = next[position];
+        });
+
+        changeAttributes(updates);
+    }, [standard, selection, attrIDByName, changeAttributes]);
+
+    const macroclassIndex = standard.indexByAttr.get('macroclass');
+    const primaryIndices = rankIndices.filter((index) => index === macroclassIndex);
+    const detailIndices = rankIndices.filter((index) => index !== macroclassIndex);
+    const problems = countProblems(issues);
+
+    return (
+        <div>
+            <AttributeList objectState={metadataTag} attrNames={['specimen_id']} />
+            <TaxonomyLevelList
+                standard={standard}
+                selection={selection}
+                issues={issues}
+                indices={primaryIndices}
+                onChange={handleChange}
+            />
+
+            <Collapse bordered={false} ghost className='cvat-simplified-taxonomy-collapse'>
+                <Panel
+                    key='taxonomy-details'
+                    header={(
+                        <span className='cvat-simplified-taxonomy-header'>
+                            Taxonomy details
+                            <TaxonomyProblemsBadge count={problems} />
+                        </span>
+                    )}
+                >
+                    <TaxonomyLevelList
+                        standard={standard}
+                        selection={selection}
+                        issues={issues}
+                        indices={detailIndices}
+                        onChange={handleChange}
+                    />
+                    {!!extraAttrNames.length && (
+                        <>
+                            <Divider style={{ margin: '6px 0' }} plain>
+                                <Text type='secondary' style={{ fontSize: 11 }}>Not in the standard</Text>
+                            </Divider>
+                            <AttributeList objectState={metadataTag} attrNames={extraAttrNames} />
+                        </>
+                    )}
+                </Panel>
+            </Collapse>
+        </div>
+    );
+}
+
 // ===================== METADATA SECTION =====================
 function MetadataSection({ states }: { states: any[] }): JSX.Element {
     const metadataTag = findTag(states, 'Metadata');
+    const standard = useTaxonomyStandard();
 
     if (!metadataTag) {
         return (
@@ -364,16 +518,62 @@ function MetadataSection({ states }: { states: any[] }): JSX.Element {
     }
 
     const labelAttrs: string[] = metadataTag.label?.attributes?.map((a: any) => a.name) ?? [];
-    // Only render the taxonomy collapse if the label actually carries any detail level.
-    const hasDetailAttrs = TAXONOMY_DETAIL_ATTRS.some((name) => labelAttrs.includes(name));
+
+    // Ranks this label carries, keeping the standard's hierarchy order.
+    const rankIndices = standard ?
+        standard.levels
+            .map((level, index) => (labelAttrs.includes(level.attr) ? index : -1))
+            .filter((index) => index >= 0) :
+        [];
+
+    const standardMode = !!standard &&
+        rankIndices.length >= Math.ceil(standard.levels.length * STANDARD_MODE_MIN_RANK_RATIO);
+
+    if (standard === undefined) {
+        // Still fetching. Show the primary fields rather than briefly rendering
+        // a hierarchy-sized label as raw text boxes and then swapping them out.
+        return (
+            <div>
+                <AttributeList objectState={metadataTag} attrNames={METADATA_PRIMARY_ATTRS} />
+                <div className='cvat-simplified-taxonomy-loading'>
+                    <Text type='secondary'>Loading taxonomic standard…</Text>
+                </div>
+            </div>
+        );
+    }
+
+    if (standardMode && standard) {
+        const rankAttrs = new Set(rankIndices.map((index) => standard.levels[index].attr));
+        const extraAttrNames = labelAttrs.filter((name) => (
+            !rankAttrs.has(name) &&
+            !METADATA_PRIMARY_ATTRS.includes(name) &&
+            !METADATA_HIDDEN_ATTRS.includes(name)
+        ));
+
+        return (
+            <StandardTaxonomySection
+                metadataTag={metadataTag}
+                standard={standard}
+                rankIndices={rankIndices}
+                extraAttrNames={extraAttrNames}
+            />
+        );
+    }
+
+    // Legacy labels (and any case where the standard is unavailable): plain
+    // fields, exactly as before. Derived from the label rather than a fixed
+    // list, so nothing the label carries is hidden.
+    const detailAttrs = labelAttrs.filter((name) => (
+        !METADATA_PRIMARY_ATTRS.includes(name) && !METADATA_HIDDEN_ATTRS.includes(name)
+    ));
 
     return (
         <div>
             <AttributeList objectState={metadataTag} attrNames={METADATA_PRIMARY_ATTRS} />
-            {hasDetailAttrs && (
+            {!!detailAttrs.length && (
                 <Collapse bordered={false} ghost className='cvat-simplified-taxonomy-collapse'>
                     <Panel header='Taxonomy details' key='taxonomy-details'>
-                        <AttributeList objectState={metadataTag} attrNames={TAXONOMY_DETAIL_ATTRS} />
+                        <AttributeList objectState={metadataTag} attrNames={detailAttrs} />
                     </Panel>
                 </Collapse>
             )}

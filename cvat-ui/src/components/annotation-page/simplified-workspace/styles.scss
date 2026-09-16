@@ -116,6 +116,40 @@
     }
 }
 
+// Standard-driven taxonomy fields
+.cvat-simplified-taxonomy-header {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.cvat-taxonomy-problems-badge {
+    background: $danger-icon-color;
+    border-radius: 8px;
+    color: white;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.6;
+    padding: 0 6px;
+    white-space: nowrap;
+}
+
+.cvat-taxonomy-field.cvat-taxonomy-field-invalid {
+    .ant-select-selector {
+        background-color: rgb(255 77 79 / 6%);
+    }
+
+    .ant-select-selection-item {
+        color: $danger-icon-color;
+        font-weight: 500;
+    }
+}
+
+.cvat-simplified-taxonomy-loading {
+    font-size: 12px;
+    padding: 6px 0;
+}
+
 // Attribute list (reuses standard ItemAttributeComponent)
 .cvat-simplified-attribute-list {
     padding: 4px 0;

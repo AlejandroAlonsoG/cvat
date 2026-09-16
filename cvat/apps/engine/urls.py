@@ -10,6 +10,7 @@ from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, Spec
 from rest_framework import routers
 
 from . import views
+from .paleo_taxonomy_view import taxonomy_standard
 
 router = routers.DefaultRouter(trailing_slash=False)
 router.register("projects", views.ProjectViewSet)
@@ -51,6 +52,8 @@ urlpatterns = [
         ),
         name="redoc",
     ),
+    # taxonomic standard for the simplified (paleontology) workspace
+    path("api/paleo/taxonomy-standard", taxonomy_standard, name="paleo-taxonomy-standard"),
     # entry point for API
     path("api/", include("cvat.apps.iam.urls")),
     path("api/", include("cvat.apps.organizations.urls")),
