@@ -15,27 +15,36 @@ import Empty from 'antd/lib/empty';
 import Divider from 'antd/lib/divider';
 import { Row } from 'antd/lib/grid';
 import Col from 'antd/lib/col';
-import { DeleteOutlined } from '@ant-design/icons';
+import message from 'antd/lib/message';
+import { DeleteOutlined, EyeInvisibleOutlined, EyeOutlined } from '@ant-design/icons';
 
 import { ActiveControl, CombinedState, Rotation } from 'reducers';
 import { ObjectType, ShapeType, getCore } from 'cvat-core-wrapper';
 import { Canvas } from 'cvat-canvas-wrapper';
 import {
     activateObject as activateObjectAction,
+    changeFrameAsync,
     createAnnotationsAsync,
+    saveAnnotationsAsync,
     updateAnnotationsAsync,
     removeObjectAsync,
     rememberObject,
     rotateCurrentFrame,
 } from 'actions/annotation-actions';
 import ItemAttributeComponent from 'components/annotation-page/standard-workspace/objects-side-bar/object-item-attribute';
+import isAbleToChangeFrame from 'utils/is-able-to-change-frame';
 
 import {
     FieldIssue, Selection, TaxonomyStandard,
     countProblems, fetchTaxonomyStandard,
     applySelection, selectionFromValues, validateSelection,
+    NOT_APPLICABLE_VALUE, unknownValue,
 } from './taxonomy-standard';
 import { TaxonomyLevelList, TaxonomyProblemsBadge } from './taxonomy-fields';
+import {
+    SECONDARY_CONTRAST_ATTR, SECONDARY_CONTRAST_KEYS, SECONDARY_FLAG_KEYS,
+    SECONDARY_SAVE_EVERY, SECONDARY_TOGGLE_POLYGONS_KEY,
+} from './secondary-mode';
 
 const cvat = getCore();
 const { Panel } = Collapse;
@@ -57,11 +66,32 @@ const STANDARD_MODE_MIN_RANK_RATIO = 0.5;
 const SPECIMEN_PREFIX_OPTIONS = ['LH', 'MCCM-LH', 'UNK', 'NO', 'ADR', 'CER-BUE', 'K-BUE'];
 const SPECIMEN_PLATE_OPTIONS = ['', 'a', 'b', 'ab', 'c'];
 
-// Taphonomy attribute names
+// Taphonomy attribute names. visual_contrast_v2 belongs to the secondary annotator and is
+// deliberately absent: neither annotator sees the other's contrast.
 const TAPHONOMY_ATTRS = ['specimen_intactness', 'surface_integrity', 'visual_contrast'];
 
 // Quick flag tag label names
-const QUICK_FLAG_LABELS = ['Noise', 'Multiple_Fossils', 'Different_Condition', 'Low_annotation_confidence'];
+const QUICK_FLAG_LABELS = [
+    'Noise', 'Multiple_Different', 'Part_Counterpart', 'Different_Condition', 'Low_annotation_confidence',
+];
+
+// Part and counterpart are annotated with one polygon each.
+const PART_COUNTERPART_LABEL = 'Part_Counterpart';
+
+const SECONDARY_FLAG_KEY_BY_LABEL: Record<string, string> = Object.fromEntries(
+    Object.entries(SECONDARY_FLAG_KEYS).map(([key, labelName]) => [labelName, key.toUpperCase()]),
+);
+
+/**
+ * True when a key press is meant for a form field rather than a shortcut.
+ */
+function isTypingTarget(target: EventTarget | null): boolean {
+    const element = target as HTMLElement | null;
+    if (!element) return false;
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) ||
+        element.isContentEditable ||
+        !!element.closest?.('.ant-select');
+}
 
 /**
  * Find tag on current frame by label name.
@@ -445,13 +475,21 @@ function StandardTaxonomySection(props: StandardTaxonomyProps): JSX.Element {
 
     const handleChange = useCallback((index: number, value: string) => {
         const next = applySelection(standard, selection, index, value);
+        const nextIssues = validateSelection(standard, next);
 
-        // One update carrying every rank the change touched.
+        // One update carrying every rank the change touched. An empty rank is stored the
+        // way the dataset writes it: Not_Applicable where the standard leaves it empty for
+        // this branch, Unknown_<Level> where it is simply not known.
         const updates: Record<number, string> = {};
         standard.levels.forEach((level, position) => {
             const attrID = attrIDByName.get(level.attr);
             if (attrID === undefined || next[position] === selection[position]) return;
-            updates[attrID] = next[position];
+            if (next[position]) {
+                updates[attrID] = next[position];
+            } else {
+                updates[attrID] = nextIssues[position].status === 'not-applicable' ?
+                    NOT_APPLICABLE_VALUE : unknownValue(level.attr);
+            }
         });
 
         changeAttributes(updates);
@@ -794,16 +832,11 @@ function SimplifiedRotateControls(): JSX.Element {
 }
 
 // ===================== QUICK FLAGS SECTION =====================
-interface QuickFlagsSectionProps {
-    states: any[];
-    labels: any[];
-    frameNumber: number;
-}
-
-function QuickFlagsSection({ states, labels, frameNumber }: QuickFlagsSectionProps): JSX.Element {
+function useFlagToggle(states: any[], labels: any[], frameNumber: number):
+(labelName: string, checked: boolean) => void {
     const dispatch = useDispatch();
 
-    const handleToggle = useCallback((labelName: string, checked: boolean) => {
+    return useCallback((labelName: string, checked: boolean) => {
         const existingTag = findTag(states, labelName);
 
         if (checked && !existingTag) {
@@ -819,21 +852,47 @@ function QuickFlagsSection({ states, labels, frameNumber }: QuickFlagsSectionPro
             dispatch(removeObjectAsync(existingTag, true));
         }
     }, [states, labels, frameNumber, dispatch]);
+}
+
+interface QuickFlagsSectionProps {
+    states: any[];
+    labels: any[];
+    frameNumber: number;
+    secondary: boolean;
+}
+
+function QuickFlagsSection({
+    states, labels, frameNumber, secondary,
+}: QuickFlagsSectionProps): JSX.Element {
+    const handleToggle = useFlagToggle(states, labels, frameNumber);
+    const polygonCount = findAllFossilPolygons(states).length;
 
     return (
         <div className='cvat-simplified-quick-flags'>
             {QUICK_FLAG_LABELS.map((labelName) => {
                 const exists = !!findTag(states, labelName);
                 const labelDef = labels.find((l: any) => l.name === labelName);
+                const shortcut = secondary ? SECONDARY_FLAG_KEY_BY_LABEL[labelName] : undefined;
+                const editable = !!labelDef && (!secondary || !!shortcut);
 
                 return (
-                    <div key={labelName} className='cvat-simplified-quick-flag-row'>
-                        <Text strong>{labelName.replace(/_/g, ' ')}</Text>
-                        <Switch
-                            checked={exists}
-                            disabled={!labelDef}
-                            onChange={(checked: boolean) => handleToggle(labelName, checked)}
-                        />
+                    <div key={labelName}>
+                        <div className='cvat-simplified-quick-flag-row'>
+                            <Text strong type={editable ? undefined : 'secondary'}>
+                                {labelName.replace(/_/g, ' ')}
+                                {shortcut && <span className='cvat-simplified-key-hint'>{shortcut}</span>}
+                            </Text>
+                            <Switch
+                                checked={exists}
+                                disabled={!editable}
+                                onChange={(checked: boolean) => handleToggle(labelName, checked)}
+                            />
+                        </div>
+                        {!secondary && exists && labelName === PART_COUNTERPART_LABEL && polygonCount < 2 && (
+                            <Text type='warning' className='cvat-simplified-flag-warning'>
+                                Draw one polygon per piece (part and counterpart)
+                            </Text>
+                        )}
                     </div>
                 );
             })}
@@ -841,8 +900,172 @@ function QuickFlagsSection({ states, labels, frameNumber }: QuickFlagsSectionPro
     );
 }
 
+// ===================== SECONDARY ANNOTATOR =====================
+function MetadataReadOnly({ states }: { states: any[] }): JSX.Element {
+    const metadataTag = findTag(states, 'Metadata');
+    if (!metadataTag) {
+        return <Empty description='No Metadata tag on this frame' image={Empty.PRESENTED_IMAGE_SIMPLE} />;
+    }
+
+    return (
+        <div className='cvat-simplified-attribute-list'>
+            {METADATA_PRIMARY_ATTRS.map((attrName) => {
+                const attrDef = metadataTag.label?.attributes?.find((a: any) => a.name === attrName);
+                if (!attrDef) return null;
+                return (
+                    <Row key={attrName} className='cvat-simplified-attribute-row'>
+                        <Col span={8}><Text className='cvat-text'>{attrName}</Text></Col>
+                        <Col span={16}><Text strong>{String(metadataTag.attributes[attrDef.id] ?? '')}</Text></Col>
+                    </Row>
+                );
+            })}
+        </div>
+    );
+}
+
+interface SecondaryReviewSectionProps {
+    states: any[];
+    labels: any[];
+    frameNumber: number;
+    showPolygons: boolean;
+    onTogglePolygons(): void;
+}
+
+/**
+ * The secondary annotator's whole job on a frame: one contrast judgement, made with the
+ * keyboard (1/2/3 rate and move on), with the primary's polygons hidden unless asked for.
+ */
+function SecondaryReviewSection(props: SecondaryReviewSectionProps): JSX.Element {
+    const {
+        states, labels, frameNumber, showPolygons, onTogglePolygons,
+    } = props;
+    const dispatch = useDispatch();
+    const jobInstance = useSelector((state: CombinedState) => state.annotation.job.instance);
+    const fossils = findAllFossilPolygons(states);
+    const toggleFlag = useFlagToggle(states, labels, frameNumber);
+    const ratedSinceSave = useRef(0);
+
+    const contrastAttr = fossils[0]?.label?.attributes?.find((a: any) => a.name === SECONDARY_CONTRAST_ATTR);
+    const values = contrastAttr ? fossils.map((f: any) => String(f.attributes[contrastAttr.id] ?? '')) : [];
+    const current = values.length && values.every((v) => v === values[0]) ? values[0] : null;
+
+    const goToNextFrame = useCallback(async (): Promise<void> => {
+        if (!jobInstance) return;
+        const from = Math.min(jobInstance.stopFrame, frameNumber + 1);
+        const next = await jobInstance.frames.search({ notDeleted: true }, from, jobInstance.stopFrame);
+        if (next === null || next === frameNumber) {
+            dispatch(saveAnnotationsAsync());
+            ratedSinceSave.current = 0;
+            message.info('Last frame of the job: annotations saved');
+            return;
+        }
+        if (isAbleToChangeFrame(next)) {
+            dispatch(changeFrameAsync(next));
+        }
+    }, [jobInstance, frameNumber, dispatch]);
+
+    const rate = useCallback(async (value: string): Promise<void> => {
+        if (!fossils.length || !contrastAttr) {
+            message.warning('No Fossil polygon on this frame: nothing to rate (F skips it)');
+            return;
+        }
+        fossils.forEach((fossil: any) => {
+            fossil.attributes = { [contrastAttr.id]: value };
+        });
+        await dispatch(updateAnnotationsAsync(fossils));
+
+        ratedSinceSave.current += 1;
+        if (ratedSinceSave.current >= SECONDARY_SAVE_EVERY) {
+            ratedSinceSave.current = 0;
+            dispatch(saveAnnotationsAsync());
+        }
+        await goToNextFrame();
+    }, [fossils, contrastAttr, dispatch, goToNextFrame]);
+
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent): void => {
+            if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+            if (isTypingTarget(event.target)) return;
+            const key = event.key.toLowerCase();
+            if (key in SECONDARY_CONTRAST_KEYS) {
+                event.preventDefault();
+                rate(SECONDARY_CONTRAST_KEYS[key]);
+            } else if (key === SECONDARY_TOGGLE_POLYGONS_KEY) {
+                event.preventDefault();
+                onTogglePolygons();
+            } else if (key in SECONDARY_FLAG_KEYS) {
+                event.preventDefault();
+                const labelName = SECONDARY_FLAG_KEYS[key];
+                toggleFlag(labelName, !findTag(states, labelName));
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [rate, onTogglePolygons, toggleFlag, states]);
+
+    return (
+        <div className='cvat-simplified-secondary-review'>
+            <Button
+                block
+                icon={showPolygons ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                onClick={onTogglePolygons}
+                disabled={!fossils.length}
+            >
+                {showPolygons ? 'Hide polygons' : 'Show polygons'}
+                <span className='cvat-simplified-key-hint'>H</span>
+            </Button>
+
+            <Text strong className='cvat-simplified-secondary-title'>Contrast (secondary)</Text>
+            {fossils.length === 0 ? (
+                <Empty
+                    description='No Fossil polygons on this frame (F: next)'
+                    image={Empty.PRESENTED_IMAGE_SIMPLE}
+                />
+            ) : (
+                <>
+                    <div className='cvat-simplified-secondary-buttons'>
+                        {Object.entries(SECONDARY_CONTRAST_KEYS).map(([key, value]) => (
+                            <Button
+                                key={value}
+                                type={current === value ? 'primary' : 'default'}
+                                onClick={() => rate(value)}
+                            >
+                                {value}
+                                <span className='cvat-simplified-key-hint'>{key}</span>
+                            </Button>
+                        ))}
+                    </div>
+                    {fossils.length > 1 && (
+                        <>
+                            <Text type='secondary' style={{ fontSize: 11 }}>
+                                1/2/3 rate every polygon; adjust one here if they differ
+                            </Text>
+                            {fossils.map((fossil: any, index: number) => (
+                                <div key={fossil.clientID} className='cvat-simplified-fossil-item'>
+                                    <Text strong>{`Fossil #${index + 1}`}</Text>
+                                    <AttributeList objectState={fossil} attrNames={[SECONDARY_CONTRAST_ATTR]} />
+                                </div>
+                            ))}
+                        </>
+                    )}
+                </>
+            )}
+            <Text type='secondary' className='cvat-simplified-secondary-help'>
+                1 Good · 2 Medium · 3 Bad (and next) · H polygons · N noise · L low confidence · F/D next/previous
+            </Text>
+        </div>
+    );
+}
+
 // ===================== MAIN RIGHT PANEL =====================
-function SimplifiedRightPanel(): JSX.Element {
+interface SimplifiedRightPanelProps {
+    secondary: boolean;
+    showPolygons: boolean;
+    onTogglePolygons(): void;
+}
+
+function SimplifiedRightPanel(props: SimplifiedRightPanelProps): JSX.Element {
+    const { secondary, showPolygons, onTogglePolygons } = props;
     const states = useSelector((state: CombinedState) => state.annotation.annotations.states);
     const labels = useSelector((state: CombinedState) => state.annotation.job.labels);
     const frameNumber = useSelector((state: CombinedState) => state.annotation.player.frame.number);
@@ -862,13 +1085,25 @@ function SimplifiedRightPanel(): JSX.Element {
                     ghost
                 >
                     <Panel header='Metadata' key='metadata' className='cvat-simplified-section'>
-                        <MetadataSection states={states} />
+                        {secondary ? <MetadataReadOnly states={states} /> : <MetadataSection states={states} />}
                     </Panel>
 
                     <Divider style={{ margin: '4px 0' }} />
 
-                    <Panel header='Fossils' key='fossils' className='cvat-simplified-section'>
-                        <FossilsSection />
+                    <Panel
+                        header={secondary ? 'Secondary review' : 'Fossils'}
+                        key='fossils'
+                        className='cvat-simplified-section'
+                    >
+                        {secondary ? (
+                            <SecondaryReviewSection
+                                states={states}
+                                labels={labels}
+                                frameNumber={frameNumber}
+                                showPolygons={showPolygons}
+                                onTogglePolygons={onTogglePolygons}
+                            />
+                        ) : <FossilsSection />}
                     </Panel>
 
                     <Divider style={{ margin: '4px 0' }} />
@@ -878,6 +1113,7 @@ function SimplifiedRightPanel(): JSX.Element {
                             states={states}
                             labels={labels}
                             frameNumber={frameNumber}
+                            secondary={secondary}
                         />
                     </Panel>
                 </Collapse>

@@ -1,908 +1,446 @@
 """
-Generates CVAT tasks (XML annotations + staging directories) from the MUPA dataset.
+Generates the CVAT annotation rounds (R1-R8) of the MUPA plan agreed on 2026-12-01.
 
-Usage:
-    python generar_cvat_rondas.py --dataset-dir /path/to/dataset [options]
+    python generar_cvat_rondas.py --dataset-dir /mnt/rhome/aag/datasets/MUPA --dry-run
+    python generar_cvat_rondas.py --dataset-dir /mnt/rhome/aag/datasets/MUPA
 
-The dataset directory must contain:
-    registries/anotaciones.xlsx  OR  artifacts/registry.parquet   (the newer of the two wins)
-    registries/hashes.xlsx                                         (optional, speeds up pHash)
+Rounds (each one closes a problem that can be trained while the next is annotated):
+    R1  Balanced 4-way macroclass: Botany, Pisces, Arthropoda, Insects.
+        50 test, 50 val and 150 train specimens per macroclass, one photo each.
+    R2  Same problem, larger: up to 100 test/val specimens and 400 train photos per macroclass.
+    R3  The rest of Botany.
+    R4  The rest of Tetrapoda (specimen ids are read from the labels while annotating).
+    R5  The rest of the well-documented core images (specimen id and family or deeper;
+        order or deeper for Insects), natural distribution.
+    R6  The rest of the core macroclasses (shallow taxonomy or no specimen id).
+    R7  Minor macroclasses: Ichnofossils, Mollusca, Vermes.
+    R8  Images with no macroclass, grouped by predicted macroclass when --r8-predictions is given.
 
-Use --registry to load a specific file instead, and --dry-run to check the round
-assignment and the taxonomy against the standard without writing anything.
+Inside every round there is one group per macroclass, so one task holds a single macroclass.
+Inside a task the images go test -> val -> train, then by folder, specimen and pHash.
+No specimen (or duplicate group from split_groups.csv) gets more than --cap photos in total;
+Spinolestes, a single specimen with ~900 photos of its preparation, gets --spinolestes-sample.
 
-The taxonomy ranks written to CVAT are read from the taxonomic standard
-(--standard), the same sheet the CVAT server and sync_taxonomy_label.py use, so
-a rank added to the sheet flows through without code changes.
+The selection is deterministic for a given registry, split and --seed. Generate once and keep
+the output: re-running on a changed registry picks different images.
 
-Outputs (written next to this script, or to --output-dir):
-    cvat_xmls/<task>.xml         pre-filled CVAT annotation XML per task
-    cvat_staging/<task>/         hard-linked (or copied) images per task
+Outputs, in --output-dir:
+    cvat_xmls/<task>.xml        CVAT for images 1.1 annotations, a Metadata tag per image
+    cvat_staging/<task>/        hard links to the images, prefixed with their position
+    manifest_rondas.csv         one row per image: round, group, task, position, split, unit
 """
 
-import os
-import re
 import argparse
 import importlib.util
-import warnings
+import os
+import re
 import shutil
-import struct
+import sys
+import warnings
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
-from itertools import combinations
 
 import numpy as np
+import pandas as pd
+from PIL import Image
 
-try:
-    import pandas as pd
-except ImportError as exc:
-    raise SystemExit("pandas is required: pip install pandas openpyxl pyarrow") from exc
-
-try:
-    from PIL import Image
-    Image.MAX_IMAGE_PIXELS = None
-    warnings.simplefilter('ignore', Image.DecompressionBombWarning)
-except ImportError as exc:
-    raise SystemExit("Pillow is required: pip install Pillow") from exc
-
-try:
-    import imagehash
-except ImportError:
-    imagehash = None
+Image.MAX_IMAGE_PIXELS = None
+warnings.simplefilter('ignore', Image.DecompressionBombWarning)
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# Plan constants
 # ---------------------------------------------------------------------------
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Genera tareas CVAT por rondas para el dataset MUPA.")
-    p.add_argument('--dataset-dir', required=True,
-                   help='Directorio raíz del dataset (contiene registries/ y/o artifacts/).')
-    p.add_argument('--output-dir', default=None,
-                   help='Directorio de salida (por defecto: junto al script).')
-    p.add_argument('--solo-calibracion', action='store_true',
-                   help='Solo genera R0 (calibración), sin procesar R1-R6.')
-    p.add_argument('--registry', default=None,
-                   help='Registry concreto (.xlsx o .parquet). Por defecto se usa el más reciente '
-                        'entre artifacts/registry.parquet y registries/anotaciones.xlsx.')
-    p.add_argument('--standard', default=DEFAULT_STANDARD_PATH,
-                   help='Estándar taxonómico (.xlsx) del que se leen los rangos a escribir '
-                        f'(por defecto: {DEFAULT_STANDARD_PATH}).')
-    p.add_argument('--dry-run', action='store_true',
-                   help='Solo muestra el reparto por rondas y el informe taxonómico; no escribe nada.')
+# Registry macroclass -> group name used in task names. Order = annotation order inside a round.
+CORE = {
+    'Botany': 'Botany',
+    'Pisces': 'Pisces',
+    'Arthropoda (Non-Insecta)': 'Arthropoda',
+    'Insects': 'Insects',
+}
+TETRAPODA = {'Tetrapoda': 'Tetrapoda'}
+MINOR = {'Icnofossil': 'Ichnofossils', 'Mollusca': 'Mollusca', 'Vermes': 'Vermes'}
+UNKNOWN_MACROCLASS = 'Unknown_Macroclass'
+NO_MACROCLASS_GROUP = 'Sin_Macroclase'
 
-    g = p.add_argument_group('R0 – calibración')
-    g.add_argument('--r0-annotators', default='Alex,Paula,JC',
-                   help='Anotadores para R0, separados por comas.')
-    g.add_argument('--r0-images-per-annotator', type=int, default=1000,
-                   help='Imágenes objetivo por anotador en R0.')
-    g.add_argument('--r0-overlap-pair-pct', type=float, default=10.0,
-                   help='%% de imágenes solapadas exclusivamente por cada par de anotadores.')
-    g.add_argument('--r0-overlap-all-pct', type=float, default=10.0,
-                   help='%% de imágenes solapadas entre TODOS los anotadores.')
-    g.add_argument('--r0-chunk-size', type=int, default=100,
-                   help='Tamaño de lote para dividir las tareas R0 por anotador.')
-    g.add_argument('--r0-seed', type=int, default=None,
-                   help='Semilla para reproducibilidad del muestreo de R0.')
-    return p
+R1_UNITS = {'test': 50, 'val': 50, 'train': 150}
+R2_UNITS_TOTAL = {'test': 100, 'val': 100}   # after R1, per macroclass
+R2_TRAIN_TOTAL = 400                          # train photos per macroclass after R1 + R2
+SPLIT_ORDER = {'test': 0, 'val': 1, 'train': 2}
 
+# Insects families are sparse in the registry, so order is its well-documented threshold
+WELL_DOCUMENTED_MIN_RANK = {'Insects': 'order'}
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
+SPINOLESTES_GENUS = 'spinolestes'
 
-CVAT_ATTR_MAX_LEN = 4096
-
-# Fallback when the standard cannot be read. Normally the ranks come from the
-# standard sheet itself (see _load_taxonomy_levels).
-TAXONOMY_LEVELS = [
+TAXONOMY_LEVELS_FALLBACK = [
     'macroclass', 'kingdom', 'subkingdom', 'phylum_division', 'subphylum',
     'superclass', 'class', 'subclass', 'infraclass', 'order', 'suborder',
     'infraorder_superfamily', 'family', 'subfamily', 'genus', 'species',
 ]
-
-# Sources that are kept in the main annotation pool (not sent to R6).
-ALLOWED_SOURCES = {'LH', 'MCCM-LH', 'MUPA', 'YCLH'}
-
-# Unknown / placeholder values that count as "not annotated" per field, on top
-# of the generic Unknown*/Sin_* pattern below.
-UNKNOWN_VALUES: dict[str, set[str]] = {
-    'specimen_id': {'unk-00000000', 'unknown', 'sin_specimen'},
-    'genus':       {'unknown_genus', 'unknown_genera', 'unknown', 'sin_genero'},
-    'class':       {'unknown_class', 'unknown', 'sin_clase'},
-    'macroclass':  {'unknown', 'sin_macroclase', 'unknown_macroclass'},
-}
-
-# Placeholders written by this script (Unknown_<Level>), by phdAlex_data_management
-# (Unknown_Class, Unknown_Genera, ...) and in folder names (Sin_Kingdom, ...).
-# The CVAT UI renders the same pattern as an empty field.
-PLACEHOLDER_RE = re.compile(r'^(unknown|sin)([\s_-].*)?$', re.IGNORECASE)
-
-# Registry column names that differ between producers, mapped to the name this
-# script uses. Only true synonyms belong here: `genera` is deliberately absent,
-# it held mixed ranks (family, order, species...) and is not the same as genus.
-COLUMN_ALIASES = {
-    'fuente': 'source',
-}
-
 DEFAULT_STANDARD_PATH = '/mnt/rhome/aag/datasets/standard_taxo/estandard_taxo.xlsx'
 DEFAULT_STANDARD_SHEET = 'Limpia'
+# This repository (the script lives in utils/mupa_cvat_rounds/)
+DEFAULT_CVAT_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+# The generated rounds are ~34 GB of hard links: kept out of this repository
+DEFAULT_ROUNDS_DIR = '/home/aag/Desktop/rhome/aag/phdAlex_classification_framework/tmp_cvat_load/rondas_v05'
 
-_PARSER_PATH = os.path.normpath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', '..', 'cvat', 'apps', 'engine', 'paleo_taxonomy.py'))
+CVAT_ATTR_MAX_LEN = 4096
+MISSING_HASH = 'f' * 16
+PLACEHOLDER_RE = re.compile(r'^(unknown|sin|not_applicable|nan|none)([\s_-].*)?$', re.IGNORECASE)
+PLACEHOLDER_ID_RE = re.compile(r'0{8}$')
 
-MISSING_DIR_SENTINEL  = '￿'
-MISSING_HASH_SENTINEL = 'f' * 16
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description='Genera las rondas R1-R8 de anotación MUPA para CVAT.')
+    p.add_argument('--dataset-dir', required=True,
+                   help='Raíz del dataset MUPA (contiene artifacts/ y split_groups.csv).')
+    p.add_argument('--output-dir', default=None,
+                   help=f'Directorio de salida (por defecto: {DEFAULT_ROUNDS_DIR}).')
+    p.add_argument('--registry', default=None, help='Por defecto: <dataset>/artifacts/registry.parquet')
+    p.add_argument('--splits', default=None, help='Por defecto: <dataset>/artifacts/splits.parquet')
+    p.add_argument('--split-groups', default=None,
+                   help='Por defecto: <dataset>/split_groups.csv (grupos de duplicados; un grupo = una unidad).')
+    p.add_argument('--hashes', default=None, help='Por defecto: <dataset>/registries/hashes.xlsx')
+    p.add_argument('--standard', default=DEFAULT_STANDARD_PATH,
+                   help='Estándar taxonómico del que se leen los rangos que se escriben en CVAT.')
+    p.add_argument('--cvat-dir', default=DEFAULT_CVAT_DIR,
+                   help='Repositorio de CVAT (para leer el estándar con el mismo parser que el servidor).')
+    p.add_argument('--rounds', default='R1,R2,R3,R4,R5,R6,R7,R8',
+                   help='Rondas a escribir. La selección siempre se calcula entera, así que '
+                        'escribir solo algunas no cambia lo que cae en cada una.')
+    p.add_argument('--task-size', type=int, default=500,
+                   help='Máximo de imágenes por tarea CVAT; un grupo mayor se parte en _01, _02...')
+    p.add_argument('--cap', type=int, default=10, help='Máximo de fotos por espécimen o grupo de duplicados.')
+    p.add_argument('--spinolestes-sample', type=int, default=40,
+                   help='Fotos que se anotan del grupo de Spinolestes.')
+    p.add_argument('--r8-predictions', default=None,
+                   help='CSV opcional (uuid, macroclass) con la macroclase predicha para agrupar R8.')
+    p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--dry-run', action='store_true', help='Solo muestra el reparto; no escribe nada.')
+    return p
 
 
 # ---------------------------------------------------------------------------
-# Data loading
+# Loading
 # ---------------------------------------------------------------------------
 
-def _read_registry_file(path: str) -> 'pd.DataFrame':
-    if path.lower().endswith('.parquet'):
-        return pd.read_parquet(path)
-    return pd.read_excel(path)
+def _is_known(series: pd.Series) -> pd.Series:
+    s = series.astype(str).str.strip()
+    return series.notna() & (s != '') & ~s.str.match(PLACEHOLDER_RE)
 
 
-def _load_registry(dataset_dir: str, explicit_path: str | None = None) -> 'pd.DataFrame':
-    """Load the annotation registry.
+def _load_dataset(args) -> pd.DataFrame:
+    root = args.dataset_dir
+    registry_path = args.registry or os.path.join(root, 'artifacts', 'registry.parquet')
+    splits_path = args.splits or os.path.join(root, 'artifacts', 'splits.parquet')
+    groups_path = args.split_groups or os.path.join(root, 'split_groups.csv')
 
-    With --registry, that exact file. Otherwise the newer of
-    artifacts/registry.parquet and registries/anotaciones.xlsx: the xlsx is the
-    file people edit by hand, and silently preferring an older parquet would
-    make those edits invisible.
-    """
-    if explicit_path:
-        if not os.path.exists(explicit_path):
-            raise FileNotFoundError(f"No existe el registry indicado: {explicit_path!r}")
-        print(f"Cargando registry: {explicit_path}")
-        return _normalize_registry(_read_registry_file(explicit_path))
+    reg = pd.read_parquet(registry_path)
+    splits = pd.read_parquet(splits_path)[['uuid', 'split']]
+    df = reg.merge(splits, on='uuid', how='left', validate='one_to_one')
+    if df['split'].isna().any():
+        raise SystemExit(f"{int(df['split'].isna().sum())} imágenes del registry no tienen split en {splits_path}.")
 
-    parquet_path = os.path.join(dataset_dir, 'artifacts', 'registry.parquet')
-    xlsx_path    = os.path.join(dataset_dir, 'registries', 'anotaciones.xlsx')
+    if os.path.exists(groups_path):
+        groups = pd.read_csv(groups_path)[['uuid', 'group_id']]
+        df = df.merge(groups, on='uuid', how='left', validate='one_to_one')
+    else:
+        print(f'[Aviso] No existe {groups_path}: los duplicados no se agrupan.')
+        df['group_id'] = np.nan
 
-    candidates = [p for p in (parquet_path, xlsx_path) if os.path.exists(p)]
-    if not candidates:
-        raise FileNotFoundError(
-            f"No se encontró registry.parquet en {parquet_path!r} "
-            f"ni anotaciones.xlsx en {xlsx_path!r}."
-        )
+    # The builder stores -1 when it could not read the file header (empty or not an image)
+    unreadable = (df['orig_width'].fillna(-1) <= 0) | (df['orig_height'].fillna(-1) <= 0)
+    if unreadable.any():
+        print(f'[Aviso] {int(unreadable.sum())} imágenes ilegibles quedan fuera de las rondas:')
+        for row in df[unreadable].itertuples():
+            print(f'    {row.uuid}  {row.current_path}')
+    df = df[~unreadable].reset_index(drop=True)
 
-    candidates.sort(key=os.path.getmtime, reverse=True)
-    for path in candidates:
-        try:
-            print(f"Cargando registry: {path}")
-            if len(candidates) > 1 and path == candidates[0]:
-                print(f"  (más reciente que {os.path.basename(candidates[1])}; usa --registry para forzar otro)")
-            return _normalize_registry(_read_registry_file(path))
-        except Exception as e:
-            reason = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
-            print(f"  [Aviso] No se pudo leer {os.path.basename(path)} ({reason}).")
-
-    raise RuntimeError('No se pudo leer ningún registry.')
-
-
-def _normalize_registry(df: 'pd.DataFrame') -> 'pd.DataFrame':
-    """Align column names across registry producers (e.g. `fuente` -> `source`)."""
-    df = df.rename(columns=lambda c: str(c).strip())
-
-    renames = {}
-    for alias, canonical in COLUMN_ALIASES.items():
-        if alias in df.columns and canonical not in df.columns:
-            renames[alias] = canonical
-    if renames:
-        print(f"  Columnas renombradas: {', '.join(f'{a} -> {c}' for a, c in renames.items())}")
-        df = df.rename(columns=renames)
-
+    print(f'Registry: {registry_path} ({len(df)} imágenes legibles)')
     return df
 
 
-def _load_taxonomy(standard_path: str) -> tuple[list[str], list[tuple[str, ...]] | None]:
-    """Rank attribute names (and accepted branches) from the taxonomic standard.
-
-    Uses the CVAT server's own parser so the ranks written here always match the
-    attributes sync_taxonomy_label.py creates on the label.
-    """
+def _load_taxonomy_levels(standard_path: str, cvat_dir: str) -> list[str]:
+    # Same parser as the CVAT server, so the written ranks match the label's attributes
+    parser_path = os.path.join(cvat_dir, 'cvat', 'apps', 'engine', 'paleo_taxonomy.py')
     try:
-        spec = importlib.util.spec_from_file_location('paleo_taxonomy', _PARSER_PATH)
+        spec = importlib.util.spec_from_file_location('paleo_taxonomy', parser_path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         standard = module.read_standard(standard_path, DEFAULT_STANDARD_SHEET)
+        levels = [level['attr'] for level in standard['levels']]
+        print(f'Estándar taxonómico: {len(levels)} rangos')
+        return levels
     except Exception as e:
-        print(f"[Aviso] No se pudo leer el estándar ({e}). Se usan los rangos por defecto "
-              f"y se omite la validación taxonómica.")
-        return list(TAXONOMY_LEVELS), None
-
-    levels = [level['attr'] for level in standard['levels']]
-    branches = [tuple(_fold(v) for v in row) for row in standard['rows']]
-    print(f"Estándar taxonómico: {standard_path} -> {len(levels)} rangos, {len(branches)} ramas")
-    return levels, branches
+        print(f'[Aviso] No se pudo leer el estándar ({e}); se usan los 16 rangos por defecto.')
+        return list(TAXONOMY_LEVELS_FALLBACK)
 
 
-def _load_hashes(dataset_dir: str) -> tuple[dict, dict]:
-    """Load pHash lookup tables indexed by uuid and file_path."""
-    hashes_path = os.path.join(dataset_dir, 'registries', 'hashes.xlsx')
+def _load_phashes(hashes_path: str) -> dict:
     if not os.path.exists(hashes_path):
-        print(f"[Aviso] hashes.xlsx no encontrado en {hashes_path!r}. Se calculará pHash desde imagen.")
-        return {}, {}
-
-    try:
-        hdf = pd.read_excel(hashes_path)
-    except Exception as e:
-        print(f"[Aviso] No se pudo leer hashes.xlsx ({e}).")
-        return {}, {}
-
-    required = {'uuid', 'phash', 'file_path'}
-    if not required.issubset(hdf.columns):
-        missing = required - set(hdf.columns)
-        print(f"[Aviso] hashes.xlsx sin columnas {missing}. Se calculará pHash desde imagen.")
-        return {}, {}
-
-    uuid_to_phash: dict = {}
-    path_to_phash: dict = {}
-
-    for _, row in hdf.iterrows():
-        phex = _normalize_phash(row.get('phash'))
-        if phex == MISSING_HASH_SENTINEL:
-            continue
-        uid = str(row.get('uuid', '')).strip().lower()
-        if uid:
-            uuid_to_phash[uid] = phex
-        pkey = _normalize_path(row.get('file_path'))
-        if pkey:
-            path_to_phash[pkey] = phex
-
-    print(f"Hashes cargados: uuid={len(uuid_to_phash)}, path={len(path_to_phash)}")
-    return uuid_to_phash, path_to_phash
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _normalize_path(val) -> str:
-    if val is None or (hasattr(val, '__class__') and val.__class__.__name__ == 'float'):
-        return ''
-    import math
-    try:
-        if math.isnan(float(val)):
-            return ''
-    except (TypeError, ValueError):
-        pass
-    p = str(val).strip().replace('\\', '/')
-    while '//' in p:
-        p = p.replace('//', '/')
-    return p.rstrip('/').lower()
-
-
-def _normalize_phash(raw) -> str:
-    if raw is None:
-        return MISSING_HASH_SENTINEL
-    s = str(raw).strip().lower()
-    s = ''.join(c for c in s if c in '0123456789abcdef')
-    return (s.zfill(16)[:16]) if s else MISSING_HASH_SENTINEL
-
-
-def _is_valid(val, field: str) -> bool:
-    """Return True if val is a meaningful (non-unknown) annotation for `field`."""
-    if val is None:
-        return False
-    try:
-        import math
-        if math.isnan(float(val)):
-            return False
-    except (TypeError, ValueError):
-        pass
-    s = str(val).strip()
-    if not s or s.lower() in {'nan', 'none', ''}:
-        return False
-    if PLACEHOLDER_RE.match(s):
-        return False
-    unknowns = UNKNOWN_VALUES.get(field, set())
-    return s.lower() not in unknowns
-
-
-def _fold(val) -> str:
-    """Case/whitespace-insensitive comparison key for taxonomy values."""
-    if val is None:
-        return ''
-    s = str(val).replace('\u00a0', ' ').strip()
-    if not s or s.lower() in {'nan', 'none'} or PLACEHOLDER_RE.match(s):
-        return ''
-    return re.sub(r'\s+', ' ', s).lower()
-
-
-def _clean_val(val, default: str, max_len: int = CVAT_ATTR_MAX_LEN) -> str:
-    """Stringify and truncate a value for a CVAT attribute."""
-    try:
-        import math
-        if math.isnan(float(val)):
-            return default
-    except (TypeError, ValueError):
-        pass
-    if val is None:
-        return default
-    s = str(val).strip()
-    if not s or s.lower() in {'nan', 'none'}:
-        return default
-    if len(s) <= max_len:
-        return s
-    suffix = '...[TRUNCATED]'
-    return s[:max_len - len(suffix)] + suffix if max_len > len(suffix) else s[:max_len]
-
-
-def _sanitize_name(name: str) -> str:
-    safe = ''.join(c if c.isalnum() or c in {'_', '-'} else '_' for c in str(name).strip())
-    while '__' in safe:
-        safe = safe.replace('__', '_')
-    return safe.strip('_') or 'Anotador'
-
-
-def _parse_annotators(raw: str) -> list[str]:
-    names = [_sanitize_name(x) for x in str(raw).split(',') if str(x).strip()]
-    seen: set = set()
-    unique = []
-    for n in names:
-        if n.lower() not in seen:
-            seen.add(n.lower())
-            unique.append(n)
-    return unique
+        print(f'[Aviso] No existe {hashes_path}: el orden dentro de carpeta no usará pHash.')
+        return {}
+    h = pd.read_excel(hashes_path, usecols=['uuid', 'phash'])
+    h['phash'] = h['phash'].astype(str).str.lower().str.replace(r'[^0-9a-f]', '', regex=True).str.zfill(16).str[:16]
+    return dict(zip(h['uuid'].astype(str), h['phash']))
 
 
 # ---------------------------------------------------------------------------
 # Round assignment
 # ---------------------------------------------------------------------------
 
-def _assign_round(row: 'pd.Series') -> 'pd.Series':
-    """
-    Assign each image to a round and a macro-label.
+def _add_unit_and_quality(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df['has_id'] = ~df['specimen_id'].astype(str).str.strip().str.contains(PLACEHOLDER_ID_RE)
+    # A duplicate group (retakes, part/counterpart) is one specimen for sampling and capping
+    df['unit'] = np.where(
+        df['group_id'].notna(), 'G' + df['group_id'].astype('Int64').astype(str),
+        np.where(df['has_id'], 'S' + df['specimen_id'].astype(str), 'U' + df['uuid'].astype(str)))
 
-    Priority cascade:
-      R6 – source is non-empty and not in ALLOWED_SOURCES (external images)
-      R1 – specimen_id is valid
-      R2 – genus is valid
-      R3 – class is valid
-      R4 – macroclass is valid
-      R5 – everything else
-    """
-    macro = str(row.get('macroclass', '')).strip()
-    # Standard macroclasses contain spaces and parentheses ("Arthropoda (Non-Insecta)");
-    # the task name doubles as a file and directory name, so keep it filesystem-safe.
-    macro_clean = _sanitize_name(macro) if _is_valid(macro, 'macroclass') else 'Sin_Macroclase'
-
-    source = str(row.get('source', '')).strip().upper()
-    if source and source not in ALLOWED_SOURCES:
-        ronda = 'R6'
-        return pd.Series([ronda, macro_clean, f'{ronda}_{macro_clean}'])
-
-    if _is_valid(row.get('specimen_id'), 'specimen_id'):
-        ronda = 'R1'
-    elif _is_valid(row.get('genus'), 'genus'):
-        ronda = 'R2'
-    elif _is_valid(row.get('class'), 'class'):
-        ronda = 'R3'
-    elif _is_valid(row.get('macroclass'), 'macroclass'):
-        ronda = 'R4'
-    else:
-        ronda = 'R5'
-
-    return pd.Series([ronda, macro_clean, f'{ronda}_{macro_clean}'])
+    family_or_deeper = _is_known(df['family']) | _is_known(df['genus']) | _is_known(df['species'])
+    order_or_deeper = family_or_deeper | _is_known(df['order'])
+    min_rank_ok = np.where(df['macroclass'].map(WELL_DOCUMENTED_MIN_RANK).eq('order'),
+                           order_or_deeper, family_or_deeper)
+    df['well_documented'] = df['has_id'] & min_rank_ok & df['macroclass'].isin(CORE)
+    return df
 
 
-# ---------------------------------------------------------------------------
-# R0 calibration round
-# ---------------------------------------------------------------------------
+def _apply_cap(df: pd.DataFrame, cap: int, spinolestes_sample: int) -> pd.DataFrame:
+    # Kept photos are spread over the unit (by campaign and path) instead of the first ones,
+    # so a long series, e.g. Spinolestes' preparation stages, is covered end to end
+    df = df.copy()
+    df['skipped_by_cap'] = False
+    spinolestes_units = set(df.loc[df['genus'].astype(str).str.lower().eq(SPINOLESTES_GENUS), 'unit'])
+    for unit, idx in df.groupby('unit').groups.items():
+        limit = spinolestes_sample if unit in spinolestes_units else cap
+        if len(idx) <= limit:
+            continue
+        ordered = df.loc[idx].sort_values(['campaign_year', 'original_path']).index
+        keep = ordered[np.unique(np.linspace(0, len(ordered) - 1, limit).round().astype(int))]
+        df.loc[ordered.difference(keep), 'skipped_by_cap'] = True
+    return df
 
-def _build_r0(
-    df: 'pd.DataFrame',
-    pool: 'pd.DataFrame',
-    annotators: list[str],
-    images_per_annotator: int,
-    pair_pct: float,
-    all_pct: float,
-    chunk_size: int,
-    seed,
-) -> tuple['pd.DataFrame', dict]:
-    """
-    Build calibration tasks (R0) with controlled overlap.
 
-    Overlap model (all percentages are relative to images_per_annotator):
-      - all_pct  → images seen by EVERY annotator
-      - pair_pct → images seen by EXACTLY each pair of annotators (exclusive)
-      - remainder → images seen by exactly ONE annotator
+def _pick_units(df: pd.DataFrame, mask: pd.Series, n: int, used_units: set, rng) -> pd.Index:
+    # One photo per unit, taken round-robin over campaigns so no campaign dominates
+    pool = df[mask & df['round'].isna() & ~df['skipped_by_cap'] & ~df['unit'].isin(used_units)]
+    if n <= 0 or pool.empty:
+        return pd.Index([])
+    pool = pool.sample(frac=1, random_state=rng.integers(2**31))
+    one_per_unit = pool.drop_duplicates('unit')
+    turn = one_per_unit.groupby('campaign_year').cumcount()
+    return one_per_unit.assign(_turn=turn).sort_values('_turn', kind='stable').index[:n]
 
-    R0 is independent: sampled images remain in the main pool and can still
-    appear in R1–R6.
-    """
-    n = int(images_per_annotator)
-    m = len(annotators)
 
-    if n <= 0 or m == 0:
-        return df, {'enabled': False, 'reason': 'no annotators or images_per_annotator <= 0'}
-
-    if chunk_size <= 0:
-        raise ValueError('--r0-chunk-size must be > 0')
-
-    pair_count = int(n * pair_pct / 100.0) if m > 1 else 0
-    all_count  = int(n * all_pct  / 100.0) if m > 1 else n
-    unique_count = n - all_count - (m - 1) * pair_count
-
-    if unique_count < 0:
-        raise ValueError(
-            f'R0 configuration is invalid: unique_count={unique_count} < 0. '
-            'Reduce --r0-overlap-pair-pct / --r0-overlap-all-pct or increase '
-            '--r0-images-per-annotator.'
-        )
-
-    pair_list = list(combinations(range(m), 2))
-    required  = all_count + len(pair_list) * pair_count + m * unique_count
-
-    if required <= 0:
-        return df, {'enabled': False, 'reason': 'required_unique_images <= 0'}
-
-    if len(pool) < required:
-        raise ValueError(
-            f'Not enough images for R0: available={len(pool)}, required={required}.'
-        )
-
-    sampled = pool.sample(n=required, random_state=seed).index.tolist()
-    cursor = 0
-
-    shared_all = sampled[cursor: cursor + all_count];              cursor += all_count
-    pair_blocks: dict = {}
-    for pair in pair_list:
-        pair_blocks[pair] = sampled[cursor: cursor + pair_count];  cursor += pair_count
-    unique_blocks: dict = {}
-    for i in range(m):
-        unique_blocks[i] = sampled[cursor: cursor + unique_count]; cursor += unique_count
-
-    # Compose per-annotator index lists
-    ann_indices: dict[str, list] = {a: [] for a in annotators}
-    for i, ann in enumerate(annotators):
-        ann_indices[ann] += shared_all
-        for (ia, ib), block in pair_blocks.items():
-            if i in (ia, ib):
-                ann_indices[ann] += block
-        ann_indices[ann] += unique_blocks[i]
-
+def assign_rounds(df: pd.DataFrame, seed: int, r8_predictions: dict | None) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    for ann in ann_indices:
-        arr = np.array(ann_indices[ann], dtype=object)
-        rng.shuffle(arr)
-        ann_indices[ann] = arr.tolist()
+    df = df.copy()
+    df['round'] = pd.NA
+    df['group'] = pd.NA
+    used_units: set = set()
 
-    # R0 is independent: sampled images are NOT removed from the main flow,
-    # so the same images can still appear in R1–R6.
-    r0_rows = []
-    task_counts: dict = {}
-    for ann, idxs in ann_indices.items():
-        for chunk_num, start in enumerate(range(0, len(idxs), chunk_size), start=1):
-            block = idxs[start: start + chunk_size]
-            task_name = f'R0_Calibracion_{ann}_{chunk_num:02d}'
-            task_counts[task_name] = len(block)
-            for idx in block:
-                row_copy = df.loc[idx].copy()
-                row_copy['cvat_task'] = task_name
-                r0_rows.append(row_copy)
+    def take(index, round_name, group):
+        df.loc[index, 'round'] = round_name
+        df.loc[index, 'group'] = group
+        used_units.update(df.loc[index, 'unit'])
 
-    df_r0 = pd.DataFrame(r0_rows, columns=df.columns) if r0_rows else pd.DataFrame(columns=df.columns)
-    df_out = pd.concat([df, df_r0], axis=0, ignore_index=True)
+    for macro, group in CORE.items():
+        for split, n in R1_UNITS.items():
+            mask = df['well_documented'] & df['macroclass'].eq(macro) & df['split'].eq(split)
+            take(_pick_units(df, mask, n, used_units, rng), 'R1', group)
 
-    summary = {
-        'enabled': True,
-        'annotators': annotators,
-        'images_per_annotator': n,
-        'all_count': all_count,
-        'pair_count': pair_count,
-        'unique_count': unique_count,
-        'required_unique_images': required,
-        'task_counts': task_counts,
-    }
-    return df_out, summary
+    for macro, group in CORE.items():
+        for split, total in R2_UNITS_TOTAL.items():
+            have = (df['round'].eq('R1') & df['macroclass'].eq(macro) & df['split'].eq(split)).sum()
+            mask = df['well_documented'] & df['macroclass'].eq(macro) & df['split'].eq(split)
+            take(_pick_units(df, mask, total - have, used_units, rng), 'R2', group)
+        have = (df['round'].eq('R1') & df['macroclass'].eq(macro) & df['split'].eq('train')).sum()
+        mask = df['well_documented'] & df['macroclass'].eq(macro) & df['split'].eq('train')
+        take(_pick_units(df, mask, R2_TRAIN_TOTAL - have, used_units, rng), 'R2', group)
 
+    free = lambda: df['round'].isna() & ~df['skipped_by_cap']
+    for macro, group in [('Botany', 'Botany')]:
+        take(df.index[free() & df['macroclass'].eq(macro)], 'R3', group)
+    for macro, group in TETRAPODA.items():
+        take(df.index[free() & df['macroclass'].eq(macro)], 'R4', group)
+    for macro, group in CORE.items():
+        take(df.index[free() & df['macroclass'].eq(macro) & df['well_documented']], 'R5', group)
+    for macro, group in CORE.items():
+        take(df.index[free() & df['macroclass'].eq(macro)], 'R6', group)
+    for macro, group in MINOR.items():
+        take(df.index[free() & df['macroclass'].eq(macro)], 'R7', group)
 
-# ---------------------------------------------------------------------------
-# Ordering: non-R0 rows sorted by parent directory + pHash
-# ---------------------------------------------------------------------------
+    rest = df.index[free()]
+    if r8_predictions:
+        predicted = df.loc[rest, 'uuid'].astype(str).map(r8_predictions)
+        names = {**CORE, **TETRAPODA, **MINOR}
+        df.loc[rest, 'group'] = predicted.map(lambda m: names.get(m, NO_MACROCLASS_GROUP))
+        df.loc[rest, 'round'] = 'R8'
+    else:
+        take(rest, 'R8', NO_MACROCLASS_GROUP)
 
-def _canonical_path(val) -> str:
-    if val is None:
-        return ''
-    raw = str(val).strip()
-    if not raw or raw.lower() in {'nan', 'none'}:
-        return ''
-    first = raw.split(';')[0].strip().replace('\\', '/')
-    while '//' in first:
-        first = first.replace('//', '/')
-    return first
-
-
-def _parent_dir(canonical: str) -> str:
-    p = canonical.rstrip('/')
-    if '/' not in p:
-        return MISSING_DIR_SENTINEL
-    parent = p.rsplit('/', 1)[0].strip().lower()
-    return parent or MISSING_DIR_SENTINEL
-
-
-_DCT32 = None
-
-def _dct32():
-    global _DCT32
-    if _DCT32 is None:
-        n = 32
-        mat = np.zeros((n, n), dtype=np.float32)
-        f0 = np.sqrt(1.0 / n)
-        f  = np.sqrt(2.0 / n)
-        for k in range(n):
-            alpha = f0 if k == 0 else f
-            for i in range(n):
-                mat[k, i] = alpha * np.cos(np.pi * (2 * i + 1) * k / (2 * n))
-        _DCT32 = mat
-    return _DCT32
-
-
-def _phash_from_file(abs_path: str) -> str:
-    if not abs_path or not os.path.exists(abs_path):
-        return MISSING_HASH_SENTINEL
-    try:
-        with Image.open(abs_path) as img:
-            if imagehash is not None:
-                return str(imagehash.phash(img, hash_size=8)).lower().zfill(16)[:16]
-            gray   = img.convert('L').resize((32, 32), Image.Resampling.LANCZOS)
-            pixels = np.asarray(gray, dtype=np.float32)
-            dct    = _dct32() @ pixels @ _dct32().T
-            low    = dct[:8, :8].flatten()
-            median = np.median(low[1:])
-            value  = 0
-            for bit in (low > median):
-                value = (value << 1) | int(bit)
-            return f'{value:016x}'
-    except Exception:
-        return MISSING_HASH_SENTINEL
-
-
-def _order_non_r0(df: 'pd.DataFrame', dataset_dir: str, hashes_by_uuid: dict, hashes_by_path: dict) -> 'pd.DataFrame':
-    """
-    Sort non-R0 rows by: task → parent_dir → specimen group pHash → specimen → pHash → stable id.
-    R0 rows are left in their original order.
-    """
-    task_col   = df['cvat_task'].fillna('').astype(str)
-    non_r0_mask = ~task_col.str.startswith('R0_')
-
-    if not non_r0_mask.any():
-        return df
-
-    ndf = df.loc[non_r0_mask].copy()
-
-    # Directory key
-    orig = ndf['original_path'] if 'original_path' in ndf.columns else pd.Series('', index=ndf.index)
-    ndf['_dir'] = orig.apply(_canonical_path).apply(_parent_dir)
-
-    # pHash (lookup first, compute from file as fallback)
-    phash_cache: dict = {}
-
-    def _row_phash(row):
-        uid = str(row.get('uuid', '')).strip().lower()
-        if uid and uid in hashes_by_uuid:
-            return hashes_by_uuid[uid]
-        for col in ('current_path', 'original_path'):
-            pval = str(row.get(col, '')).strip()
-            if pval:
-                first = pval.split(';')[0].strip()
-                key = _normalize_path(first)
-                if key and key in hashes_by_path:
-                    return hashes_by_path[key]
-        # fallback: compute from image file
-        rel = str(row.get('current_path', '')).strip()
-        if not rel:
-            return MISSING_HASH_SENTINEL
-        abs_path = os.path.normpath(os.path.join(dataset_dir, rel))
-        if abs_path not in phash_cache:
-            phash_cache[abs_path] = _phash_from_file(abs_path)
-        return phash_cache[abs_path]
-
-    ndf['_phash'] = ndf.apply(_row_phash, axis=1)
-    ndf['_sid']   = ndf.index.astype(str)
-
-    def _norm_specimen(val):
-        if val is None:
-            return ''
-        s = str(val).strip()
-        if s.lower() in {'', 'nan', 'none', 'unk-00000000', 'unknown', 'sin_specimen'}:
-            return ''
-        return s
-
-    spec = ndf['specimen_id'].apply(_norm_specimen) if 'specimen_id' in ndf.columns else pd.Series('', index=ndf.index)
-    ndf['_sgrp'] = np.where(spec == '', 'UNK:' + ndf['_sid'], 'ID:' + spec)
-
-    ndf['_sgrp_phash'] = ndf.groupby(['cvat_task', '_dir', '_sgrp'])['_phash'].transform('min')
-
-    ndf = ndf.sort_values(
-        ['cvat_task', '_dir', '_sgrp_phash', '_sgrp', '_phash', '_sid'],
-        ascending=True, kind='mergesort',
-    )
-
-    r0_df  = df.loc[~non_r0_mask].copy()
-    merged = pd.concat([ndf, r0_df])
-
-    merged['_tsort'] = merged['cvat_task'].fillna('').astype(str)
-    merged['_is_r0'] = merged['_tsort'].str.startswith('R0_')
-    for col in ('_dir', '_phash', '_sid', '_sgrp', '_sgrp_phash'):
-        merged.loc[merged['_is_r0'], col] = MISSING_HASH_SENTINEL if 'phash' in col else ''
-
-    merged = merged.sort_values(
-        ['_tsort', '_dir', '_sgrp_phash', '_sgrp', '_phash', '_sid'],
-        ascending=True, kind='mergesort',
-    )
-    return merged.drop(columns=['_dir', '_phash', '_sid', '_sgrp', '_sgrp_phash', '_tsort', '_is_r0'], errors='ignore')
+    leftover = df['round'].isna() & ~df['skipped_by_cap']
+    if leftover.any():
+        raise SystemExit(f'{int(leftover.sum())} imágenes sin ronda: revisar las macroclases del registry '
+                         f"({sorted(df.loc[leftover, 'macroclass'].unique())}).")
+    return df
 
 
 # ---------------------------------------------------------------------------
-# Taxonomy report
+# Tasks and ordering
 # ---------------------------------------------------------------------------
 
-def _report_taxonomy(df: 'pd.DataFrame', levels: list[str], branches: list[tuple[str, ...]] | None) -> None:
-    """Warn about registry columns and values the CVAT UI will not accept.
+GROUP_ORDER = list(CORE.values()) + list(TETRAPODA.values()) + list(MINOR.values()) + [NO_MACROCLASS_GROUP]
 
-    A row is consistent when some branch of the standard agrees with every rank
-    the row fills. Inconsistent rows still load; they show up in red in CVAT.
-    """
-    missing = [level for level in levels if level not in df.columns]
-    if missing:
-        print(f"  [Aviso] El registry no tiene columnas para {len(missing)} rango(s): {', '.join(missing)}. "
-              f"Se escribirán como desconocidos.")
 
-    if branches is None:
-        return
+def build_tasks(df: pd.DataFrame, phashes: dict, task_size: int) -> pd.DataFrame:
+    sel = df[df['round'].notna()].copy()
+    sel['_split_order'] = sel['split'].map(SPLIT_ORDER)
+    first_path = sel['original_path'].astype(str).str.split(';').str[0].str.replace('\\', '/', regex=False)
+    sel['_folder'] = first_path.str.rsplit('/', n=1).str[0].str.lower()
+    sel['_phash'] = sel['uuid'].astype(str).map(phashes).fillna(MISSING_HASH)
+    # Photos of one specimen stay together, and specimens follow each other by visual similarity
+    sel['_unit_phash'] = sel.groupby(['round', 'group', '_split_order', '_folder', 'unit'])['_phash'].transform('min')
+    sel['_group_order'] = sel['group'].map({g: i for i, g in enumerate(GROUP_ORDER)})
+    sel = sel.sort_values(['round', '_group_order', '_split_order', '_folder', '_unit_phash', 'unit', '_phash', 'uuid'],
+                          kind='mergesort')
 
-    present = [(i, level) for i, level in enumerate(levels) if level in df.columns]
-    if not present:
-        return
-
-    keys = df[[level for _, level in present]].apply(
-        lambda row: tuple(_fold(v) for v in row), axis=1)
-
-    verdicts: dict[tuple, bool] = {}
-    for key in keys.unique():
-        filled = [(i, value) for (i, _), value in zip(present, key) if value]
-        verdicts[key] = any(all(branch[i] == value for i, value in filled) for branch in branches)
-
-    bad = keys[~keys.map(verdicts)]
-    total = len(keys)
-    print(f"  Taxonomía: {total - len(bad)}/{total} filas coherentes con el estándar.")
-    if bad.empty:
-        return
-
-    print(f"  [Aviso] {len(bad)} filas no encajan en ninguna rama del estándar (saldrán en rojo en CVAT).")
-    # Name the first offending value per distinct combination, top 10.
-    culprits: dict[str, int] = {}
-    for key, count in bad.value_counts().items():
-        for i, (idx, level) in enumerate(present):
-            prefix = [(present[j][0], key[j]) for j in range(i + 1) if key[j]]
-            if key[i] and not any(all(b[k] == v for k, v in prefix) for b in branches):
-                label = f"{level}={key[i]}"
-                culprits[label] = culprits.get(label, 0) + int(count)
-                break
-    for label, count in sorted(culprits.items(), key=lambda kv: -kv[1])[:10]:
-        print(f"      {count:6d}  {label}")
+    tasks = []
+    for (round_name, group), block in sel.groupby(['round', 'group'], sort=False):
+        group_pos = GROUP_ORDER.index(group) + 1
+        base = f'{round_name}_{group_pos}_{group}'
+        n_parts = -(-len(block) // task_size)
+        for part, start in enumerate(range(0, len(block), task_size), start=1):
+            chunk = block.iloc[start:start + task_size].copy()
+            chunk['task'] = base if n_parts == 1 else f'{base}_{part:02d}'
+            chunk['position'] = np.arange(1, len(chunk) + 1)
+            tasks.append(chunk)
+    out = pd.concat(tasks)
+    out['staged_name'] = [f'{p:04d}_{os.path.basename(str(c))}' for p, c in zip(out['position'], out['current_path'])]
+    return out.drop(columns=[c for c in out.columns if c.startswith('_')])
 
 
 # ---------------------------------------------------------------------------
-# XML + staging generation
+# Output
 # ---------------------------------------------------------------------------
 
-def _make_xml(
-    group: 'pd.DataFrame', dataset_dir: str, task_staging_dir: str, taxonomy_levels: list[str],
-) -> tuple[ET.Element, int, int, list, list]:
-    """
-    Build an <annotations> XML element for one task, and hard-link/copy images
-    into `task_staging_dir`.
+def _clean(val, default: str) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return default
+    s = str(val).strip()
+    if not s or s.lower() in {'nan', 'none'}:
+        return default
+    suffix = '...[TRUNCATED]'
+    return s if len(s) <= CVAT_ATTR_MAX_LEN else s[:CVAT_ATTR_MAX_LEN - len(suffix)] + suffix
 
-    Returns (annotations_elem, files_ok, errors, error_details, warning_details).
-    """
+
+def _unknown_default(level: str) -> str:
+    return 'Unknown_' + level.replace('_', ' ').title().replace(' ', '_')
+
+
+def write_task(task: pd.DataFrame, dataset_dir: str, xml_dir: str, staging_dir: str, levels: list[str]) -> list:
+    name = task['task'].iloc[0]
+    task_dir = os.path.join(staging_dir, name)
+    if os.path.exists(task_dir):
+        shutil.rmtree(task_dir)
+    os.makedirs(task_dir)
+
+    problems = []
     annotations = ET.Element('annotations')
     ET.SubElement(annotations, 'version').text = '1.1'
+    for frame, row in enumerate(task.itertuples(index=False)):
+        src = os.path.join(dataset_dir, str(row.current_path))
+        dest = os.path.join(task_dir, row.staged_name)
+        if not os.path.exists(src):
+            problems.append((name, row.uuid, 'archivo no encontrado', src))
+            continue
+        try:
+            os.link(src, dest)
+        except OSError:
+            shutil.copy2(src, dest)
+        image = ET.SubElement(annotations, 'image', id=str(frame), name=row.staged_name,
+                              width=str(int(row.orig_width)), height=str(int(row.orig_height)))
+        tag = ET.SubElement(image, 'tag', label='Metadata', source='manual')
+        values = row._asdict()
+        ET.SubElement(tag, 'attribute', name='uuid').text = _clean(values['uuid'], 'unknown')
+        ET.SubElement(tag, 'attribute', name='specimen_id').text = _clean(values['specimen_id'], 'UNK-00000000')
+        ET.SubElement(tag, 'attribute', name='original_path').text = _clean(values['original_path'], 'N/A')
+        for level in levels:
+            ET.SubElement(tag, 'attribute', name=level).text = _clean(values.get(level), _unknown_default(level))
 
-    files_ok = 0
-    errors   = 0
-    error_details: list = []
-    warn_details:  list = []
-    cross_drive_warned = [False]
-
-    for idx, row in group.reset_index(drop=True).iterrows():
-        rel_path = str(row.get('current_path', ''))
-        abs_path = os.path.normpath(os.path.join(dataset_dir, rel_path))
-        filename = os.path.basename(abs_path)
-
-        w, h = 1000, 1000
-        dest  = os.path.join(task_staging_dir, filename)
-
-        if os.path.exists(abs_path):
-            try:
-                with Image.open(abs_path) as img:
-                    w, h = img.size
-            except Exception as e:
-                warn_details.append({
-                    'task': row.get('cvat_task', ''),
-                    'uuid': str(row.get('uuid', 'unknown')),
-                    'current_path': rel_path,
-                    'warning': f'Cannot read image dimensions: {e}',
-                })
-
-            if not os.path.exists(dest):
-                try:
-                    os.link(abs_path, dest)
-                except OSError:
-                    if not cross_drive_warned[0]:
-                        print('  [Aviso] Copiando archivos (discos distintos).')
-                        cross_drive_warned[0] = True
-                    try:
-                        shutil.copy2(abs_path, dest)
-                    except Exception as e:
-                        errors += 1
-                        error_details.append({
-                            'task': row.get('cvat_task', ''),
-                            'uuid': str(row.get('uuid', 'unknown')),
-                            'current_path': rel_path,
-                            'error': f'Copy failed: {e}',
-                        })
-                        _write_image_xml(annotations, idx, filename, w, h, row, taxonomy_levels)
-                        continue
-            files_ok += 1
-        else:
-            errors += 1
-            error_details.append({
-                'task': row.get('cvat_task', ''),
-                'uuid': str(row.get('uuid', 'unknown')),
-                'current_path': rel_path,
-                'error': 'File not found',
-            })
-
-        _write_image_xml(annotations, idx, filename, w, h, row, taxonomy_levels)
-
-    return annotations, files_ok, errors, error_details, warn_details
+    xml = minidom.parseString(ET.tostring(annotations)).toprettyxml(indent='  ')
+    with open(os.path.join(xml_dir, f'{name}.xml'), 'w', encoding='utf-8') as f:
+        f.write(xml)
+    return problems
 
 
-def _write_image_xml(
-    annotations: ET.Element, idx: int, filename: str, w: int, h: int, row: 'pd.Series',
-    taxonomy_levels: list[str],
-) -> None:
-    """Append one <image> element with a full <tag label="Metadata"> to `annotations`."""
-    image_elem = ET.SubElement(annotations, 'image', id=str(idx), name=filename, width=str(w), height=str(h))
-    tag_elem   = ET.SubElement(image_elem, 'tag', label='Metadata', source='manual')
+def print_summary(df: pd.DataFrame, tasks: pd.DataFrame) -> None:
+    table = pd.crosstab(tasks['round'], tasks['group']).reindex(columns=[g for g in GROUP_ORDER if g in set(tasks['group'])])
+    table['Total'] = table.sum(axis=1)
+    table['Horas (100/h)'] = (table['Total'] / 100).round(1)
+    table['Horas acumuladas'] = table['Horas (100/h)'].cumsum().round(1)
+    print('\nReparto por ronda y grupo:')
+    print(table.to_string())
+    print(f"\nImágenes en rondas: {len(tasks)} | saltadas por el límite por espécimen: {int(df['skipped_by_cap'].sum())}"
+          f" | total registry: {len(df)}")
+    per_split = pd.crosstab([tasks['round'], tasks['group']], tasks['split']).reindex(columns=['test', 'val', 'train'])
+    print('\nR1 y R2 por split:')
+    print(per_split.loc[['R1', 'R2']].to_string())
+    print(f"\nTareas: {tasks['task'].nunique()}")
+    for name, n in tasks.groupby('task', sort=False).size().items():
+        print(f'    {name:28s} {n:5d}')
 
-    # Fixed fields
-    fixed = {
-        'uuid':          _clean_val(row.get('uuid'),          'unknown'),
-        'specimen_id':   _clean_val(row.get('specimen_id'),   'UNK-00000000'),
-        'original_path': _clean_val(row.get('original_path'), 'N/A'),
-        'source':        _clean_val(row.get('source'),        'Unknown_Source'),
-    }
-    for k, v in fixed.items():
-        ET.SubElement(tag_elem, 'attribute', name=k).text = v
-
-    # Every rank of the standard
-    for level in taxonomy_levels:
-        unknown_default = f'Unknown_{level.replace("_", " ").title().replace(" ", "_")}'
-        val = _clean_val(row.get(level), unknown_default)
-        ET.SubElement(tag_elem, 'attribute', name=level).text = val
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main() -> None:
     args = _build_parser().parse_args()
+    args.dataset_dir = os.path.abspath(args.dataset_dir)
+    output_dir = os.path.abspath(args.output_dir or DEFAULT_ROUNDS_DIR)
 
-    dataset_dir = os.path.abspath(args.dataset_dir)
-    output_dir  = os.path.abspath(args.output_dir) if args.output_dir else os.path.dirname(os.path.abspath(__file__))
-    xml_dir     = os.path.join(output_dir, 'cvat_xmls')
-    staging_dir = os.path.join(output_dir, 'cvat_staging')
-    if not args.dry_run:
-        os.makedirs(xml_dir,     exist_ok=True)
-        os.makedirs(staging_dir, exist_ok=True)
+    df = _load_dataset(args)
+    df = _add_unit_and_quality(df)
+    df = _apply_cap(df, args.cap, args.spinolestes_sample)
 
-    # --- Load data ---
-    df = _load_registry(dataset_dir, args.registry)
-    taxonomy_levels, branches = _load_taxonomy(args.standard)
-    _report_taxonomy(df, taxonomy_levels, branches)
+    r8_predictions = None
+    if args.r8_predictions:
+        pred = pd.read_csv(args.r8_predictions)
+        r8_predictions = dict(zip(pred['uuid'].astype(str), pred['macroclass']))
 
-    # --- Assign rounds R1-R6 ---
-    print('Clasificando imágenes en rondas R1–R6...')
-    df[['ronda_base', 'macro_limpia', 'cvat_task']] = df.apply(_assign_round, axis=1)
-    print('  ' + ', '.join(f'{r}={n}' for r, n in df['ronda_base'].value_counts().sort_index().items()))
+    df = assign_rounds(df, args.seed, r8_predictions)
+    tasks = build_tasks(df, _load_phashes(args.hashes or os.path.join(args.dataset_dir, 'registries', 'hashes.xlsx')),
+                        args.task_size)
+
+    if tasks['uuid'].duplicated().any():
+        raise SystemExit('Hay imágenes repetidas entre tareas; no se escribe nada.')
+    print_summary(df, tasks)
 
     if args.dry_run:
-        tasks = df.groupby('cvat_task').size()
-        print(f"\n[dry-run] {len(tasks)} tareas R1-R6 (R0 no se muestrea en dry-run):")
-        for task, n in tasks.items():
-            print(f"    {task:40s} {n:6d}")
         print('\n[dry-run] No se ha escrito nada.')
         return
 
-    hashes_by_uuid, hashes_by_path = _load_hashes(dataset_dir)
+    wanted = {r.strip() for r in args.rounds.split(',') if r.strip()}
+    levels = _load_taxonomy_levels(args.standard, args.cvat_dir)
+    xml_dir = os.path.join(output_dir, 'cvat_xmls')
+    staging_dir = os.path.join(output_dir, 'cvat_staging')
+    os.makedirs(xml_dir, exist_ok=True)
+    os.makedirs(staging_dir, exist_ok=True)
 
-    # --- Build R0 calibration ---
-    annotators = _parse_annotators(args.r0_annotators)
-    if not annotators:
-        raise ValueError('No valid annotators found in --r0-annotators.')
+    manifest_cols = ['uuid', 'round', 'group', 'task', 'position', 'staged_name', 'split', 'unit',
+                     'specimen_id', 'macroclass', 'campaign_year', 'current_path']
+    tasks[manifest_cols].to_csv(os.path.join(output_dir, 'manifest_rondas.csv'), index=False)
 
-    print('Configurando R0 (calibración)...')
-    df, r0_summary = _build_r0(
-        df=df,
-        pool=df,
-        annotators=annotators,
-        images_per_annotator=args.r0_images_per_annotator,
-        pair_pct=args.r0_overlap_pair_pct,
-        all_pct=args.r0_overlap_all_pct,
-        chunk_size=args.r0_chunk_size,
-        seed=args.r0_seed,
-    )
+    problems = []
+    for name, task in tasks[tasks['round'].isin(wanted)].groupby('task', sort=False):
+        print(f'  {name} ({len(task)} imágenes)')
+        problems += write_task(task, args.dataset_dir, xml_dir, staging_dir, levels)
 
-    if r0_summary.get('enabled'):
-        s = r0_summary
-        print(
-            f'R0 generada:\n'
-            f'  Anotadores:             {", ".join(s["annotators"])}\n'
-            f'  Imágenes / anotador:    {s["images_per_annotator"]}\n'
-            f'  Solapadas (todos):      {s["all_count"]}\n'
-            f'  Solapadas (por par):    {s["pair_count"]}\n'
-            f'  Exclusivas / anotador:  {s["unique_count"]}\n'
-            f'  Imágenes únicas usadas: {s["required_unique_images"]}'
-        )
-    else:
-        print(f'R0 no generada: {r0_summary.get("reason")}')
-
-    # --- Order non-R0 rows ---
-    print('Ordenando rondas R1+ por directorio y similitud visual (pHash)...')
-    df = _order_non_r0(df, dataset_dir, hashes_by_uuid, hashes_by_path)
-
-    # --- Generate outputs ---
-    if args.solo_calibracion:
-        grouped = df[df['cvat_task'].str.startswith('R0_')].groupby('cvat_task')
-        print(f'\n[Modo solo-calibración] Generando solo R0 en: {output_dir}\n')
-    else:
-        grouped = df.groupby('cvat_task', sort=False)
-        print(f'\nGenerando XMLs y staging en: {output_dir}\n')
-
-    total_files = 0
-    total_errors = 0
-    all_error_details: list = []
-    all_warn_details:  list = []
-
-    for task_name, group in grouped:
-        print(f'  {task_name} ({len(group)} imágenes)...')
-
-        task_staging = os.path.join(staging_dir, task_name)
-        if os.path.exists(task_staging):
-            shutil.rmtree(task_staging)
-        os.makedirs(task_staging, exist_ok=True)
-
-        annotations, n_ok, n_err, errs, warns = _make_xml(group, dataset_dir, task_staging, taxonomy_levels)
-        total_files  += n_ok
-        total_errors += n_err
-        all_error_details.extend(errs)
-        all_warn_details.extend(warns)
-
-        xml_str  = minidom.parseString(ET.tostring(annotations)).toprettyxml(indent='  ')
-        xml_path = os.path.join(xml_dir, f'{task_name}.xml')
-        with open(xml_path, 'w', encoding='utf-8') as f:
-            f.write(xml_str)
-
-    print(f'\n¡Completado!')
-    print(f'  Archivos enlazados/copiados: {total_files}')
-
-    if total_errors:
-        print(f'  Errores: {total_errors}')
-        for i, e in enumerate(all_error_details, 1):
-            print(f'    [{i}] task={e["task"]} uuid={e["uuid"]} path={e["current_path"]} → {e["error"]}')
-
-    if all_warn_details:
-        print(f'  Advertencias (tamaño no legible): {len(all_warn_details)}')
+    print(f'\nEscrito en {output_dir}')
+    if problems:
+        print(f'[Error] {len(problems)} imágenes no se pudieron preparar:')
+        for p in problems[:50]:
+            print('   ', *p)
+        sys.exit(1)
 
 
 if __name__ == '__main__':

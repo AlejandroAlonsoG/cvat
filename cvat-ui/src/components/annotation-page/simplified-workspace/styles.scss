@@ -262,3 +262,59 @@
         background: rgba(24, 144, 255, 0.06);
     }
 }
+
+// ===== Flags =====
+.cvat-simplified-key-hint {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 4px;
+    font-size: 10px;
+    font-weight: normal;
+    line-height: 14px;
+    border: 1px solid $border-color-1;
+    border-radius: 3px;
+    color: $text-color-secondary;
+}
+
+.cvat-simplified-flag-warning {
+    display: block;
+    font-size: 11px;
+    margin: -2px 0 4px;
+}
+
+// ===== Secondary annotator =====
+.cvat-simplified-secondary-review {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.cvat-simplified-secondary-title {
+    margin-top: 4px;
+}
+
+.cvat-simplified-secondary-buttons {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+}
+
+.cvat-simplified-secondary-help {
+    font-size: 11px;
+}
+
+// The primary's polygons are read-only for the secondary annotator: they can look, not edit.
+.cvat-simplified-secondary {
+    .cvat_canvas_shape,
+    .cvat_canvas_text {
+        pointer-events: none;
+    }
+}
+
+// Hidden only on screen; nothing about the annotation changes.
+.cvat-simplified-polygons-hidden {
+    .cvat_canvas_shape,
+    .cvat_canvas_text {
+        display: none !important;
+    }
+}

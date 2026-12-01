@@ -1,3 +1,39 @@
+## 0. It is a service now — normally you do nothing
+
+systemctl --user status cvat.service cvat-watchdog.timer cvat-backup.timer
+journalctl --user -u cvat-watchdog.service -n 30 --no-pager     # what the watchdog has been doing
+ls -lh ~/cvat-backups/                                         # 14 dailies + 8 weeklies, 03:30
+
+# Boot and OOM both recover on their own: docker.service ExecStartPre reaps the stale
+# runc state, then restart:always brings the containers back. Measured 2026-10-15:
+# SIGKILL dockerd -> API 200 again in 1m59s, unattended, postgres shut down cleanly.
+# The watchdog (every 30 min) is only a backstop for what that cannot fix.
+
+# Before working on the stack by hand, stand the watchdog down so it cannot fight you:
+touch ~/.cvat-maintenance
+rm ~/.cvat-maintenance        # re-arm when done
+
+# Manual equivalents of what the service does:
+~/bin/cvat-up.sh              # compose up -d, idempotent
+~/bin/cvat-reap.sh -n         # dry run: show orphans/stale runc state
+~/bin/cvat-reap.sh            # reap them
+~/bin/cvat-watchdog.sh        # one watchdog pass now
+~/bin/cvat-backup.sh          # one backup now
+
+# NEVER sudo any of the above — the stack is on the rootless daemon and the
+# scripts refuse to run as root. Only §0b needs root.
+
+## 0b. Root setup — ONE TIME, needed for reboots to work
+
+# Without this, rootless docker fails at every boot (see §2) and the stack never starts.
+sudo cp /tmp/rootlesskit-apparmor.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now rootlesskit-apparmor.service
+
+# Optional: make aag's slice a worse OOM target when other users fill the RAM.
+sudo mkdir -p /etc/systemd/system/user@10096.service.d
+sudo cp /tmp/user-memory.conf /etc/systemd/system/user@10096.service.d/memory.conf
+sudo systemctl daemon-reload
+
 cd ~/Desktop/rhome/aag/cvat
 export http_proxy="http://192.168.22.3:8080"
 export https_proxy="http://192.168.22.3:8080"

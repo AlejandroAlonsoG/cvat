@@ -200,6 +200,10 @@ export default (state = defaultState, action: AnyAction): AnnotationState => {
 
             const defaultLabel = job.labels.length ? job.labels[0] : null;
             const isReview = job.stage === JobStage.VALIDATION;
+            // Paleontology jobs (a Metadata tag plus Fossil polygons) open in the simplified
+            // workspace, in every stage: its validation mode is the secondary annotator's view.
+            const isPaleontology = job.labels.some((label: Label) => label.name === 'Metadata') &&
+                job.labels.some((label: Label) => label.name?.toLowerCase() === 'fossil');
             let workspaceSelected = null;
             let activeObjectType;
             let activeShapeType = null;
@@ -214,7 +218,10 @@ export default (state = defaultState, action: AnyAction): AnnotationState => {
                 if (queryParameters.initialWorkspace !== Workspace.STANDARD3D) {
                     workspaceSelected = queryParameters.initialWorkspace;
                 }
-                workspaceSelected = workspaceSelected || (isReview ? Workspace.REVIEW : Workspace.STANDARD);
+                workspaceSelected = workspaceSelected || (
+                    (isPaleontology && Workspace.SIMPLIFIED) ||
+                    (isReview ? Workspace.REVIEW : Workspace.STANDARD)
+                );
             } else {
                 workspaceSelected = Workspace.STANDARD3D;
                 activeShapeType = ShapeType.CUBOID;
@@ -280,7 +287,7 @@ export default (state = defaultState, action: AnyAction): AnnotationState => {
                     instance: job.dimension === DimensionType.DIMENSION_2D ? new Canvas() : new Canvas3d(),
                 },
                 colors,
-                workspace: isReview && job.dimension === DimensionType.DIMENSION_2D ?
+                workspace: isReview && !isPaleontology && job.dimension === DimensionType.DIMENSION_2D ?
                     Workspace.REVIEW : workspaceSelected,
             };
         }

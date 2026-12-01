@@ -40,6 +40,15 @@ export type FieldStatus =
     | 'conflict'; // a real term at this rank, but it contradicts a rank above
 
 const PLACEHOLDER_RE = /^(unknown|sin|desconocido)([\s_-].*)?$/i;
+// The dataset writes this where the standard leaves the cell empty for the branch.
+const NOT_APPLICABLE_RE = /^not[\s_-]?applicable$/i;
+
+export const NOT_APPLICABLE_VALUE = 'Not_Applicable';
+
+/** The registry's placeholder for an unset rank: Unknown_Class, Unknown_Phylum_Division... */
+export function unknownValue(attr: string): string {
+    return `Unknown_${attr.split('_').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join('_')}`;
+}
 
 /** Collapse the whitespace variants that survive an Excel round-trip. */
 export function normalize(value: unknown): string {
@@ -56,7 +65,7 @@ export function isPlaceholder(value: unknown): boolean {
     const text = normalize(value);
     if (!text || text === '-' || text === '--') return true;
     if (/^n\/?a$/i.test(text) || /^none$/i.test(text)) return true;
-    return PLACEHOLDER_RE.test(text);
+    return PLACEHOLDER_RE.test(text) || NOT_APPLICABLE_RE.test(text);
 }
 
 /** Case- and accent-insensitive key, so 'Huergina' and 'huergina' are the same term. */
